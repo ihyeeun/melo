@@ -8,6 +8,7 @@
   padding-top: 36px;
   padding-inline: 16px;
   padding-bottom: 0;
+  min-width: 0;
 }
 
 /* 다 펼쳐도 상태바와 검색창이 가려지지 않게 위쪽을 비워 둔다. */
