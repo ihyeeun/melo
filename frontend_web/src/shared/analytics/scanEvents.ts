@@ -1,5 +1,9 @@
 import { track } from "@/shared/analytics/analytics";
 import { EVENT_NAME } from "@/shared/analytics/analytics.constants";
+import {
+  getMenuAnalyticsProperties,
+  type MenuSaveAnalyticsItem,
+} from "@/shared/analytics/menuSaveEvent.util";
 
 // 사진 기록 이벤트의 공통 틀: 시작 → 인식 결과(성공 · 실패). 음식 사진과 영양성분표가 같은 모양이다
 export type ScanKind = "food" | "label";
@@ -27,8 +31,15 @@ export function trackScanStart(
   track(SCAN_EVENT[kind].start, { source, image_from: imageFrom });
 }
 
-export function trackScanSuccess(kind: ScanKind, source: ScanSource) {
-  track(SCAN_EVENT[kind].success, { source });
+export function trackScanSuccess(
+  kind: ScanKind,
+  source: ScanSource,
+  menus?: MenuSaveAnalyticsItem[],
+) {
+  track(SCAN_EVENT[kind].success, {
+    source,
+    ...(menus ? { menus: menus.map(getMenuAnalyticsProperties) } : {}),
+  });
 }
 
 // reason은 사진 실패 원인 구분(getPhotoFailureReason)과 같은 값

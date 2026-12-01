@@ -5,8 +5,13 @@ import {
   uploadChatNutritionLabelImageFeedback,
 } from "@/features/camera/api/uploadCapturedImage.api";
 import { MODE } from "@/features/camera/constants/camera.constant";
+import type { AppApiError } from "@/shared/api/apiClient";
 import type { CameraCaptureResponsePayload } from "@/shared/api/bridge/nativeBridge.types";
 import type { ScreenRequestScope } from "@/shared/api/screenRequests";
+import type {
+  ChatFeedbackResponseDto,
+  ChatNutritionLabelFeedbackResponseDto,
+} from "@/shared/api/types/api.response.dto";
 import type { UseMutationCallback } from "@/shared/api/types/callback.types";
 
 interface AnalyzeImageProps {
@@ -14,7 +19,12 @@ interface AnalyzeImageProps {
   screen: ScreenRequestScope;
 }
 
-export function useImageAnalysisMutation(callbacks?: UseMutationCallback) {
+export function useImageAnalysisMutation(
+  callbacks?: UseMutationCallback<
+    AppApiError,
+    ChatFeedbackResponseDto | ChatNutritionLabelFeedbackResponseDto
+  >,
+) {
   return useMutation({
     mutationFn: ({ image, screen }: AnalyzeImageProps) =>
       screen.run(async () => {

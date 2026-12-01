@@ -64,8 +64,19 @@ export function ImageAnalysisFlow({
     isPending: analyzePending,
     isSuccess: analysisSuccess,
   } = useImageAnalysisMutation({
-    onSuccess: () => {
-      trackScanSuccess(getScanKind(mode), "chat");
+    onSuccess: (result) => {
+      const kind = getScanKind(mode);
+
+      trackScanSuccess(
+        kind,
+        "chat",
+        kind === "food"
+          ? (result.feedback?.menus ?? []).map((menu) => ({
+              menu_id: menu.menu_id,
+              menu_name: menu.menu_name,
+            }))
+          : undefined,
+      );
     },
     onError: (error) => {
       // 분석 실패

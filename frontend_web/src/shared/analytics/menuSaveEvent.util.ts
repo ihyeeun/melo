@@ -7,7 +7,8 @@ export type MenuSaveAnalyticsItem = {
   menu_weight?: number;
 };
 
-function getMenuAnalyticsProperties(menu: MenuSaveAnalyticsItem) {
+// menu_save와 food_scan_success의 menus가 같은 형식을 쓴다
+export function getMenuAnalyticsProperties(menu: MenuSaveAnalyticsItem) {
   return {
     menu_id: menu.menu_id,
     ...(menu.menu_name ? { menu_name: menu.menu_name } : {}),

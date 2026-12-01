@@ -160,7 +160,14 @@ export default function MealRecordCreatePage() {
         }
 
         hasRecognitionSucceeded = true;
-        trackScanSuccess("food", "diet");
+        trackScanSuccess(
+          "food",
+          "diet",
+          imageData.menu_ids.map((id, index) => ({
+            menu_id: id,
+            menu_name: imageData.menu_names[index],
+          })),
+        );
 
         // 100개를 넘으면 이미 담긴 음식부터, 인식된 순서대로 100개까지만 담는다
         const recognizedMenus = Array.from(menusById.values());
