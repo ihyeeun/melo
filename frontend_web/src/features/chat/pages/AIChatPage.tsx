@@ -529,16 +529,10 @@ export default function AIChatPage() {
                     type="button"
                     className={`${styles.autoCompleteItemButton} body-s-medium text-primary`}
                     onPointerDown={(event) => {
-                      if (!event.isPrimary || event.button !== 0) return;
-
+                      if (!event.isPrimary) return;
                       event.preventDefault();
-                      handleAutoCompleteKeywords(menuName);
                     }}
-                    onClick={(event) => {
-                      if (event.detail === 0) {
-                        handleAutoCompleteKeywords(menuName);
-                      }
-                    }}
+                    onClick={() => handleAutoCompleteKeywords(menuName)}
                   >
                     {menuName}
                   </button>
@@ -616,11 +610,8 @@ export default function AIChatPage() {
             onPointerDown={(event) => {
               if (!event.isPrimary) return;
               event.preventDefault();
-              setIsTextMealRecordMode(false);
             }}
-            onClick={(event) => {
-              if (event.detail === 0) setIsTextMealRecordMode(false);
-            }}
+            onClick={() => setIsTextMealRecordMode(false)}
           >
             <span className="body-s-medium text-primary">식사 기록 모드</span>
             <SystemIcon name="exit" size={16} className="text-primary" />
