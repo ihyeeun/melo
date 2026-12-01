@@ -153,12 +153,14 @@ function ProfileLoadFailedScreen({ onRetry }: { onRetry: () => void }) {
 
   useEffect(() => {
     const error = queryClient.getQueryState(queryKeys.profile)?.error;
+    const apiError = error instanceof AppApiError ? error : null;
+    // 실패 이유마다 이슈를 나눈다. 정하지 않으면 배포마다 스택이 달라져 같은 실패가 여러 이슈로 흩어진다
     captureMessage("Profile load failed screen shown", {
       level: "error",
-      tags:
-        error instanceof AppApiError
-          ? { status_code: String(error.statusCode), error_code: error.error }
-          : undefined,
+      tags: apiError
+        ? { status_code: String(apiError.statusCode), error_code: apiError.error }
+        : undefined,
+      fingerprint: ["profile-load-failed", apiError?.error ?? "unknown"],
     });
   }, [queryClient]);
 
