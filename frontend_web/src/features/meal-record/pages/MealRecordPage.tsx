@@ -43,10 +43,7 @@ import {
 } from "@/features/meal-record/utils/menuDraftSync";
 import { PATH } from "@/router/path";
 import { getMealDetailPath, getMealRecordPath, getMealSearchPath } from "@/router/pathHelpers";
-import {
-  type MenuSaveAnalyticsItem,
-  trackDiaryMenuSave,
-} from "@/shared/analytics/menuSaveEvent.util";
+import { type MenuSaveAnalyticsItem, trackMenuSave } from "@/shared/analytics/menuSaveEvent.util";
 import { isRequestAbortError } from "@/shared/api/requestCancellation";
 import {
   MEAL_TYPE_OPTIONS,
@@ -128,6 +125,7 @@ type DisplayMenuItem = {
   unit?: number;
   weight?: number;
   data_source?: number;
+  isDeleted?: boolean;
 };
 
 const MEAL_RECORD_PERIOD_OPTIONS: MealRecordPeriod[] = ["오전", "오후"];
@@ -136,6 +134,7 @@ const MEAL_RECORD_MINUTE_OPTIONS = Array.from({ length: 60 }, (_, index) =>
   String(index).padStart(2, "0"),
 );
 
+// screen: DIET-04-001
 export default function MealRecordPage() {
   const navigate = useNavigate();
   const location = useLocation();
@@ -156,8 +155,10 @@ export default function MealRecordPage() {
     [location.state],
   );
   const dayText = isToday(parseDateKey(dateKey))
-    ? "오늘의"
+    ? "오늘"
     : formatDateKeyToMonthDayWeekdayLabel(dateKey);
+  // 요약 값은 고른 끼니의 칼로리 합이라 끼니 이름을 함께 쓴다
+  const mealTypeLabel = MEAL_TYPE_OPTIONS.find((option) => option.key === mealType)?.label ?? "";
 
   const { data: currentMenus, isPending: isSummaryReady } = useDayMealsQuery(dateKey);
 
@@ -184,7 +185,6 @@ export default function MealRecordPage() {
     currentDraft?.image === null
       ? null
       : (normalizeMealImage(currentDraft?.image ?? currentMenus?.imagesByTime[mealType]) ?? null);
-  const didNotEat = Boolean(currentMenus?.didNotEatByTime[mealType]);
   const currentMenuItems = useMemo(
     () => currentMenus?.menusByTime[mealType] ?? [],
     [currentMenus, mealType],
@@ -301,6 +301,7 @@ export default function MealRecordPage() {
       unit: menu.unit,
       weight: menu.weight,
       data_source: menu.data_source,
+      isDeleted: menu.is_deleted === 1,
     });
 
     if (!hasCurrentDraft) {
@@ -398,7 +399,6 @@ export default function MealRecordPage() {
       return sum + menu.calories;
     }, 0);
   }, [displayMenuItems]);
-  const showDidNotEatState = didNotEat && displayMenuItems.length === 0;
   const selectedMealRecordTime =
     normalizeMealRecordTime(currentDraft?.mealTime) ??
     getBaselineMealRecordTime(mealType) ??
@@ -426,13 +426,7 @@ export default function MealRecordPage() {
   const handleConfirmTime = () => {
     setMealTime({ key: draftKey, mealTime: toMealRecordTime(draftMealRecordTime) });
     setIsTimeSheetOpen(false);
-  };
-
-  const handleResetTime = () => {
-    const defaultTime = getCurrentMealRecordTime();
-    setDraftMealRecordTime(toMealRecordTimeValue(defaultTime));
-    setMealTime({ key: draftKey, mealTime: defaultTime });
-    setIsTimeSheetOpen(false);
+    toast.success("시간을 수정했어요");
   };
 
   const handleRemoveMenu = (menuId: number) => {
@@ -474,12 +468,12 @@ export default function MealRecordPage() {
     }
 
     try {
+      // 바뀐 게 없으면 저장 안내 없이 닫는다
       if (changedRequests.length === 0) {
         clearAllDrafts();
-        toast.success("식사 기록이 저장되었어요");
         navigateBack({
           animate: false,
-          fallbackTo: PATH.DIARY,
+          fallbackTo: PATH.HOME,
           skipBackHandler: true,
         });
         return;
@@ -501,14 +495,14 @@ export default function MealRecordPage() {
           });
 
           if (deleteResult === DELETE_MEAL_RECORD_RESULT.FAILED_RECOVERED) {
-            toast.warning("식사 기록 저장에 실패했어요. 잠시 후 다시 시도해주세요.");
+            toast.error("식사 기록을 저장하지 못했어요", "잠시 후 다시 시도해주세요");
             return;
           }
 
           if (deleteResult === DELETE_MEAL_RECORD_RESULT.FAILED_UNRECOVERED) {
             clearAllDrafts();
             toast.warning("서버가 불안정해요. 잠시 후 다시 시도해주세요.");
-            resetStackflow(PATH.DIARY, { animate: false });
+            resetStackflow(PATH.HOME, { animate: false });
             return;
           }
 
@@ -517,7 +511,11 @@ export default function MealRecordPage() {
 
         await registerMealAsync(request, {
           onSuccess: () => {
-            trackDiaryMenuSave(getSavedMenusFromRequest(request));
+            trackMenuSave({
+              source: "diet",
+              menus: getSavedMenusFromRequest(request),
+              isEdit: currentMenus.menusByTime[request.time].length > 0,
+            });
           },
         });
       }
@@ -525,13 +523,13 @@ export default function MealRecordPage() {
       clearAllDrafts();
       navigateBack({
         animate: false,
-        fallbackTo: PATH.DIARY,
+        fallbackTo: PATH.HOME,
         skipBackHandler: true,
       });
-      toast.success("식사 기록이 저장되었어요");
+      toast.success("식사를 기록했어요");
     } catch (error) {
       if (isRequestAbortError(error)) return;
-      toast.warning("식사 기록 저장에 실패했어요", "잠시 후 다시 시도해주세요.");
+      toast.error("식사 기록을 저장하지 못했어요", "잠시 후 다시 시도해주세요");
     }
   };
 
@@ -554,13 +552,13 @@ export default function MealRecordPage() {
   useStackflowBackHandler(handleBackGuard);
 
   const handleBack = () => {
-    navigateBack({ fallbackTo: PATH.DIARY });
+    navigateBack({ fallbackTo: PATH.HOME });
   };
 
   const handleExit = () => {
     clearAllDrafts();
     navigateBack({
-      fallbackTo: PATH.DIARY,
+      fallbackTo: PATH.HOME,
       skipBackHandler: true,
     });
   };
@@ -585,7 +583,9 @@ export default function MealRecordPage() {
 
       <main className={`main ${styles.content}`}>
         <article className={styles.summaryCard}>
-          <p className="body-s-regular text-secondary">{dayText} 섭취 칼로리</p>
+          <p className="body-s-regular text-secondary">
+            {dayText} {mealTypeLabel} 섭취 칼로리
+          </p>
 
           <div className={`${styles.calorieRow} textNoWrap`}>
             <span className={`title-xl-medium`}>
@@ -647,16 +647,13 @@ export default function MealRecordPage() {
                   unit={menu.unit}
                   weight={menu.weight}
                   data_source={menu.data_source}
+                  isDeleted={menu.isDeleted}
                   icon="delete"
                   onIconClick={() => handleRemoveMenu(menu.id)}
                   onClick={() => handleMenuDetail(menu.id)}
                 />
               ))}
             </div>
-          ) : showDidNotEatState ? (
-            <article className={styles.didNotEatState}>
-              <p className="title-m-semi">안 먹었어요</p>
-            </article>
           ) : (
             <button type="button" className={styles.emptyState} onClick={handleMealSearchNavigate}>
               <img src="/icons/characters/question.png" alt="" aria-hidden="true" width={200} />
@@ -689,27 +686,25 @@ export default function MealRecordPage() {
         <SystemIcon name="plus" size={28} />
       </button> */}
 
+      {/* screen: DIET-04-001_modal-exit */}
       <ConfirmModal
         open={isExitConfirmOpen}
         onOpenChange={setIsExitConfirmOpen}
-        title="변경사항을 저장하지 않고 나갈까요?"
-        cancelText="나가기"
-        confirmText="계속 수정"
-        onCancel={handleExit}
-        onConfirm={() => {}}
+        title="변경 사항을 저장하지 않고 나갈까요?"
+        confirmText="나가기"
+        cancelText="계속 수정"
+        actionOrder="confirm-cancel"
+        emphasis="cancel"
+        onConfirm={handleExit}
       />
 
+      {/* screen: DIET-04-001_modal-time */}
       <BottomSheet
         isOpen={isTimeSheetOpen}
         onClose={() => setIsTimeSheetOpen(false)}
         bodyClassName={styles.timeSheetBody}
         disableContentDrag
         title="식사 시간"
-        titleRightSlot={
-          <button type="button" onClick={handleResetTime} className="marginLeft">
-            <span className="body-l-regular text-tertiary">삭제</span>
-          </button>
-        }
       >
         <div className={styles.timeSheetContent}>
           <ScrollWheelPicker

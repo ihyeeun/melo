@@ -35,6 +35,7 @@ import {
   useSearchParams,
 } from "@/shared/navigation/stackflowNavigation";
 import { getTodayFormatDateKey, isValidDateKey } from "@/shared/utils/dateFormat";
+import { dismissKeyboard } from "@/shared/utils/keyboard.util";
 
 import styles from "../styles/WorkoutSearchPage.module.css";
 
@@ -48,8 +49,8 @@ const EQUIPMENT_OPTIONS = [
   "폼롤러",
   "머신",
   "스미스 머신",
-  "맨몸",
   "케이블 머신",
+  "맨몸",
   "기타",
 ] as const;
 
@@ -67,6 +68,7 @@ function trackWorkoutRecordCompleted() {
   });
 }
 
+// screen: EXR-01-002
 export default function WorkoutSearchPage() {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
@@ -83,7 +85,7 @@ export default function WorkoutSearchPage() {
     useDeleteWorkoutRecordMutation({
       onError: (error) => {
         if (isRequestAbortError(error)) return;
-        toast.warning("운동 기록을 제외하지 못했어요", "잠시 후 다시 시도해주세요.");
+        toast.error("운동을 빼지 못했어요. 다시 시도해주세요.");
       },
     });
   const inputRef = useRef<HTMLInputElement>(null);
@@ -189,7 +191,7 @@ export default function WorkoutSearchPage() {
 
   const handleComplete = () => {
     if (hasAddedWorkoutRecord()) {
-      toast.success("운동 기록을 완료했어요");
+      toast.success("운동을 기록했어요");
       trackWorkoutRecordCompleted();
     }
 
@@ -211,6 +213,7 @@ export default function WorkoutSearchPage() {
   };
 
   const handleUpsertWorkout = (workoutId: number) => {
+    dismissKeyboard();
     navigate(getWorkoutUpsertPath(dateKey, workoutId, workoutPathOptions), {
       state: {
         workoutRecord: selectedWorkoutRecordMap.get(workoutId),
@@ -219,6 +222,7 @@ export default function WorkoutSearchPage() {
   };
 
   const handleRemoveWorkout = (workoutId: number) => {
+    dismissKeyboard();
     if (isDeletePending || !selectedWorkoutRecordMap.has(workoutId)) return;
 
     if (isEditSession) {
@@ -230,6 +234,7 @@ export default function WorkoutSearchPage() {
   };
 
   const handleWorkoutDetail = (workoutId: number) => {
+    dismissKeyboard();
     navigate(getWorkoutDetailSheetPath(dateKey, workoutId, workoutPathOptions));
   };
 
@@ -259,13 +264,29 @@ export default function WorkoutSearchPage() {
       );
     }
 
+    // 검색어 · 필터 없이 목록이 비는 일은 없으므로 불러오기 실패로 본다
+    if (workouts.length === 0 && !hasSearchCondition) {
+      return (
+        <section className={styles.emptyWorkoutListSection}>
+          <p className="body-l-medium">운동 목록을 불러오지 못했어요</p>
+          <Button
+            variant="text"
+            size="xs"
+            onClick={() => {
+              void refetch();
+            }}
+          >
+            다시 시도
+          </Button>
+        </section>
+      );
+    }
+
     if (workouts.length === 0) {
       return (
         <section className={styles.emptyWorkoutListSection}>
           <img src="/icons/characters/question.png" width={200} />
-          <p className="body-l-medium text-tertiary">
-            {hasSearchCondition ? "검색 결과가 없어요" : "표시할 운동이 없어요"}
-          </p>
+          <p className="body-l-medium text-tertiary">검색 결과가 없어요</p>
         </section>
       );
     }
@@ -305,7 +326,8 @@ export default function WorkoutSearchPage() {
         onBack={handleBack}
       />
 
-      <main className={styles.main}>
+      {/* 목록을 끌어 스크롤하면 키보드를 내린다 (_global 검색 화면 키보드) */}
+      <main className={styles.main} onTouchMove={dismissKeyboard}>
         <section className={styles.filterSection} aria-label="운동 검색 필터">
           <FilterTabGroup
             options={BODY_PART_OPTIONS}
@@ -322,7 +344,7 @@ export default function WorkoutSearchPage() {
         <ScrollFogArea sizes={{ top: 10, bottom: 20 }}>{renderSearchState()}</ScrollFogArea>
       </main>
 
-      <footer className={`footer`}>
+      <footer className="footer hide-on-keyboard">
         <Button fullWidth size="m" disabled={isDeletePending} onClick={handleComplete}>
           추가 완료
         </Button>

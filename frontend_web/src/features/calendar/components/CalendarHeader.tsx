@@ -13,9 +13,11 @@ type Props = {
   onToggleViewMode: () => void;
   onPrev: () => void;
   onNext: () => void;
+  canGoNext?: boolean;
   onToday: () => void;
 };
 
+// screen: COM-00-003
 export default function CalendarHeader({
   viewMode,
   viewDate,
@@ -23,6 +25,7 @@ export default function CalendarHeader({
   onToggleViewMode,
   onPrev,
   onNext,
+  canGoNext = true,
   onToday,
 }: Props) {
   const weekTitle = isToday(selectedDate) ? "오늘" : formatCalendarHeader(selectedDate, "week");
@@ -69,6 +72,7 @@ export default function CalendarHeader({
               className={styles.navButton}
               onClick={onNext}
               aria-label="다음 달"
+              disabled={!canGoNext}
               tabIndex={isMonthView ? 0 : -1}
             >
               <SystemIcon name="arrow-filled-right" size={24} />

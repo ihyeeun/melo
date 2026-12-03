@@ -1,18 +1,19 @@
 import { useEffect, useMemo, useRef } from "react";
 
-import { useTargetCaloriesMutation } from "@/features/onboarding/hooks/mutations/useRecommendMutation";
-import { getGoalWeekEstimate } from "@/features/onboarding/utils/calculateGoalWeek";
 import {
+  getCaloriesRecommendationKey,
+  getTargetCaloriesFeedback,
   GOAL_CALORIES_MAX,
   GOAL_CALORIES_MIN,
-  type GoalEditDraft,
-  validateGoalCalories,
 } from "@/features/profile/goalEdit.model";
+import { useTargetCaloriesMutation } from "@/features/profile/hooks/mutations/useRecommendMutation";
 import { useGetProfileQuery } from "@/features/profile/hooks/queries/useProfileQuery";
 import {
   useEnsureGoalEditFlow,
   useGoalEditDraft,
+  useGoalEditFlowStore,
   useGoalEditHasActiveFlow,
+  useSetGoalEditRecommendationBasis,
   useUpdateGoalEditDraft,
 } from "@/features/profile/stores/goalEditFlow.store";
 import styles from "@/features/profile/styles/GoalEditPage.module.css";
@@ -24,33 +25,7 @@ import { NumberInput } from "@/shared/commons/input/NumberInput";
 import { toast } from "@/shared/commons/toast/toast";
 import { useNavigate } from "@/shared/navigation/stackflowNavigation";
 
-function getGoalWeekMessage(data: GoalEditDraft) {
-  const targetCalories = data.target_calories;
-
-  if (targetCalories === undefined) {
-    return "목표 칼로리를 입력하면 예상 기간을 확인할 수 있어요";
-  }
-
-  if (
-    !Number.isInteger(targetCalories) ||
-    targetCalories < GOAL_CALORIES_MIN ||
-    targetCalories > GOAL_CALORIES_MAX
-  ) {
-    return "목표 칼로리는 1~99999 사이로 입력해주세요";
-  }
-
-  const estimate = getGoalWeekEstimate(data, targetCalories);
-  if (estimate.status === "invalid" && estimate.reason === "insufficient_data") {
-    return "목표 달성 기간을 계산할 정보가 부족해요";
-  }
-
-  if (estimate.status === "invalid") {
-    return "해당 칼로리로는 목표 달성이 어려워요";
-  }
-
-  return `목표 달성까지 약 ${estimate.weeks}주 걸려요`;
-}
-
+// screen: PRF-01-004
 export default function GoalEditTargetCaloriesPage() {
   const navigate = useNavigate();
   const { data: profile, isPending } = useGetProfileQuery();
@@ -58,6 +33,7 @@ export default function GoalEditTargetCaloriesPage() {
   const hasActiveFlow = useGoalEditHasActiveFlow();
   const ensureGoalEditFlow = useEnsureGoalEditFlow();
   const updateDraft = useUpdateGoalEditDraft();
+  const setRecommendationBasis = useSetGoalEditRecommendationBasis();
   const visibleDraft = hasActiveFlow ? draft : null;
   const hasEditedCaloriesRef = useRef(false);
   const {
@@ -91,7 +67,7 @@ export default function GoalEditTargetCaloriesPage() {
       ? "추천 목표 칼로리를 불러오지 못했어요"
       : recommendedCalories === undefined
         ? "추천 목표 칼로리를 계산할 정보가 부족해요"
-        : `추천하는 목표 칼로리는 ${Math.trunc(recommendedCalories)}kcal 예요`;
+        : `추천하는 목표 칼로리는 ${Math.round(recommendedCalories).toLocaleString("ko-KR")}kcal예요`;
 
   useEffect(() => {
     if (!profile) {
@@ -106,32 +82,41 @@ export default function GoalEditTargetCaloriesPage() {
 
     let cancelled = false;
     hasEditedCaloriesRef.current = false;
+    const basisKey = getCaloriesRecommendationKey(requestPayload);
 
     recommendCalories(requestPayload, {
       onSuccess: (calories) => {
         // 늦게 도착한 추천값이 사용자가 입력하거나 지운 값을 덮어쓰지 않도록 한다.
         if (cancelled || hasEditedCaloriesRef.current) return;
+        // 계산에 들어가는 값이 그대로면 지금 값(저장된 값 · 직접 고친 값)을 유지한다
+        if (useGoalEditFlowStore.getState().recommendationBasis.calories === basisKey) return;
 
-        updateDraft({ target_calories: Math.trunc(calories) });
+        updateDraft({ target_calories: Math.round(calories) });
+        setRecommendationBasis({ calories: basisKey });
       },
       onError: (error) => {
         if (isRequestAbortError(error)) return;
         if (cancelled) return;
 
-        toast.warning("추천 목표 칼로리를 불러오지 못했어요", "목표 칼로리를 직접 입력해주세요.");
+        toast.error("추천 목표 칼로리를 불러오지 못했어요", "목표 칼로리를 직접 입력해주세요");
       },
     });
 
     return () => {
       cancelled = true;
     };
-  }, [recommendCalories, requestPayload, updateDraft]);
+  }, [recommendCalories, requestPayload, setRecommendationBasis, updateDraft]);
 
   const handleTargetCaloriesChange = (value?: number) => {
-    if (value !== undefined && value > GOAL_CALORIES_MAX) return;
+    // 0으로 시작하거나 최댓값을 넘는 입력은 받지 않는다
+    if (value !== undefined && (value < GOAL_CALORIES_MIN || value > GOAL_CALORIES_MAX)) return;
 
     hasEditedCaloriesRef.current = true;
     updateDraft({ target_calories: value === undefined ? undefined : Math.trunc(value) });
+    // 직접 고친 값은 지금 입력값 기준으로 정한 값이라, 계산에 들어가는 값이 바뀌기 전까지 유지한다
+    if (visibleDraft) {
+      setRecommendationBasis({ calories: getCaloriesRecommendationKey(visibleDraft) });
+    }
   };
 
   const handleBack = () => {
@@ -141,9 +126,9 @@ export default function GoalEditTargetCaloriesPage() {
   const handleGoNutrient = () => {
     if (!visibleDraft || isRecommendationPending) return;
 
-    const validationError = validateGoalCalories(visibleDraft);
-    if (validationError) {
-      toast.warning(validationError.title, validationError.description);
+    const feedback = getTargetCaloriesFeedback(visibleDraft, visibleDraft.target_calories);
+    if (!feedback.isValid) {
+      toast.warning(feedback.message, feedback.detail);
       return;
     }
 
@@ -152,7 +137,7 @@ export default function GoalEditTargetCaloriesPage() {
 
   return (
     <div className={`${styles.page} page`}>
-      <PageHeader onBack={handleBack} />
+      <PageHeader title="목표 재설정" onBack={handleBack} />
 
       <main className="main">
         {isPending && !visibleDraft && (
@@ -188,7 +173,7 @@ export default function GoalEditTargetCaloriesPage() {
             <p
               className={`body-l-regular text-secondary textCenter ${styles.calculateWeekMessage}`}
             >
-              {getGoalWeekMessage(visibleDraft)}
+              {getTargetCaloriesFeedback(visibleDraft, visibleDraft.target_calories).message}
             </p>
           </section>
         )}

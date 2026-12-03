@@ -4,8 +4,10 @@ import { useEffect, useRef, useState } from "react";
 
 import { MODE } from "@/features/camera/constants/camera.constant";
 import {
-  getAnalyticsErrorMessage,
   getCapturedImagePreviewSrc,
+  getRecognitionErrorFeedback,
+  getRecordFailureReason,
+  getScanKind,
 } from "@/features/camera/utils/cameraCapture";
 import { getChatHistory } from "@/features/chat/api/chat.api";
 import { AssistantPendingMessage } from "@/features/chat/components/AssistantPendingMessage";
@@ -16,9 +18,7 @@ import { MealTimeSelectCard } from "@/features/chat/pages/AIChatPage";
 import { useClearImage, useGetImage } from "@/features/chat/stores/camera.store";
 import styles from "@/features/chat/styles/AIChatPage.module.css";
 import { getCurrentDateTime } from "@/features/chat/utils/date.util";
-import { track } from "@/shared/analytics/analytics";
-import { EVENT_NAME } from "@/shared/analytics/analytics.constants";
-import { trackScanMenuSave } from "@/shared/analytics/menuSaveEvent.util";
+import { trackScanFail, trackScanSuccess } from "@/shared/analytics/scanEvents";
 import { isRequestAbortError } from "@/shared/api/requestCancellation";
 import { captureScreenRequestScope, type ScreenRequestScope } from "@/shared/api/screenRequests";
 import type { MealType } from "@/shared/api/types/api.dto";
@@ -29,16 +29,15 @@ interface MealTimeDecision {
   mealTime?: MealType;
 }
 
+// screen: CHA-01-001
 export function ImageAnalysisFlow({
   enabled,
   waitForResponse,
   onAnalysisStart,
-  onNutritionAnalyzed,
 }: {
   enabled?: boolean;
   waitForResponse: (chatId: number) => Promise<void>;
   onAnalysisStart: () => void;
-  onNutritionAnalyzed: (chatId: number) => void;
 }) {
   const { id: screenId, isActive } = useActivity();
   const queryClient = useQueryClient();
@@ -65,13 +64,19 @@ export function ImageAnalysisFlow({
     isPending: analyzePending,
     isSuccess: analysisSuccess,
   } = useImageAnalysisMutation({
-    onSuccess: () => {
-      // 분석 성공
-      if (mode === "FOOD") {
-        track(EVENT_NAME.FOOD_SCAN_SUCCESS, { source: "chat_food_camera" });
-      } else if (mode === "NUTRITION_LABEL") {
-        track(EVENT_NAME.LABEL_SCAN_SUCCESS, { source: "chat_nutrition_camera" });
-      }
+    onSuccess: (result) => {
+      const kind = getScanKind(mode);
+
+      trackScanSuccess(
+        kind,
+        "chat",
+        kind === "food"
+          ? (result.feedback?.menus ?? []).map((menu) => ({
+              menu_id: menu.menu_id,
+              menu_name: menu.menu_name,
+            }))
+          : undefined,
+      );
     },
     onError: (error) => {
       // 분석 실패
@@ -82,27 +87,15 @@ export function ImageAnalysisFlow({
         return;
       }
 
-      const errorMessage = getAnalyticsErrorMessage(error, "");
+      trackScanFail(getScanKind(mode), { source: "chat", reason: getRecordFailureReason(error) });
 
-      if (mode === "FOOD") {
-        track(EVENT_NAME.FOOD_SCAN_FAIL, {
-          reason: errorMessage || "음식 메뉴 분석 실패",
-          source: "chat_food_camera",
-        });
-      } else if (mode === "NUTRITION_LABEL") {
-        track(EVENT_NAME.LABEL_SCAN_FAIL, {
-          reason: errorMessage || "영양성분표 이미지 분석 실패",
-          source: "chat_nutrition_camera",
-        });
-      }
-
-      const retryMessage =
-        mode === "FOOD" ? "음식이 잘 보이도록 다시 촬영해 주세요" : "선명하게 다시 촬영해 주세요";
+      // 사진 기록 화면의 실패 모달과 같은 원인별 문구를 채팅 하단 토스트로 보여 준다
+      const feedback = getRecognitionErrorFeedback(error, getImage?.source ?? "camera");
 
       toast.show({
         type: "error",
-        title: errorMessage,
-        description: retryMessage,
+        title: feedback.title,
+        description: feedback.description,
         timeout: 0,
         dismissible: true,
         position: "bottom",
@@ -162,16 +155,6 @@ export function ImageAnalysisFlow({
         const history = await refreshChatHistory(queryClient, screen);
         screen.assertActive();
 
-        if (mode === MODE.NUTRITION) {
-          const chatId = history.chat_list[0]?.id;
-
-          if (chatId === undefined) {
-            throw new Error("분석한 대화를 찾지 못했어요.");
-          }
-
-          onNutritionAnalyzed(chatId);
-        }
-
         setHistoryStatus("success");
 
         if (shouldSaveMeal && selectedMealTime !== undefined) {
@@ -189,19 +172,12 @@ export function ImageAnalysisFlow({
             mealTime: selectedMealTime,
             menus: (result.feedback?.menus ?? []).map((menu) => ({
               id: menu.menu_id,
+              name: menu.menu_name,
               quantity: menu.estimated_quantity ?? menu.weight,
               mode: menu.estimated_quantity != null ? "weight" : "unit",
             })),
             image: result.image_url ?? undefined,
             screen,
-          });
-
-          trackScanMenuSave({
-            menus:
-              result.feedback?.menus.map(({ menu_id, menu_name }) => ({ menu_id, menu_name })) ??
-              [],
-            scanType: "photo",
-            source: "chat_tab",
           });
           screen.assertActive();
         }
@@ -215,7 +191,7 @@ export function ImageAnalysisFlow({
           setHistoryStatus("error");
           setFlowError("분석 결과를 대화에 불러오지 못했어요.");
         } else {
-          setFlowError("식사 기록 처리를 완료하지 못했어요. 기록을 확인해 주세요.");
+          setFlowError("식사 기록 처리를 완료하지 못했어요. 기록을 확인해주세요.");
         }
       }
     }
@@ -234,7 +210,6 @@ export function ImageAnalysisFlow({
     registerChatMeal,
     clearImage,
     waitForResponse,
-    onNutritionAnalyzed,
   ]);
 
   const isHistoryLoading = analysisSuccess && historyStatus === "pending";

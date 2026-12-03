@@ -2,6 +2,7 @@ import { handleWebMessage } from "@/src/shared/api/bridge/handleWebMessage";
 import { createBridgeRequestRegistry } from "@/src/shared/api/bridge/bridgeRequestRegistry";
 import { subscribeAuthExpired } from "@/src/shared/auth/authSessionEvents";
 import {
+  type AppTabConfig,
   type AppTabName,
   type OptionalTabName,
   getNativeTabHistoryAction,
@@ -9,6 +10,7 @@ import {
   getWebTabStackAction,
   isAppTabName,
   normalizeOptionalTabs,
+  normalizeTabConfig,
   resolveTabFromPath,
   shouldUseNativeBackOnTabExit,
 } from "@/src/shared/navigation/appTabNavigation";
@@ -16,7 +18,9 @@ import {
   createWebNavigationCommandDispatchSource,
   createWebNavigationCommandScript,
 } from "@/src/shared/navigation/webNavigationCommand";
+import * as Sentry from "@sentry/react-native";
 import { router } from "expo-router";
+import * as Updates from "expo-updates";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AppState,
@@ -38,6 +42,21 @@ import { LoadingOverlay, Typo } from "@/src/shared/ui";
 import { semantic } from "@/src/shared/styles/color";
 
 const APP_FOREGROUND_EVENT_NAME = "MELO_APP_FOREGROUND";
+const WEBVIEW_PROCESS_RESTART_WINDOW_MS = 10_000;
+const WEBVIEW_PROCESS_TERMINATED_ERROR: WebViewLoadError = {
+  title: "화면을 불러오지 못했어요",
+  description: "문제가 발생했어요. 잠시 후 다시 시도해주세요.",
+  detail: "web content process terminated",
+};
+const APP_UPDATE_READY_SCRIPT = `
+  window.__MELO_APP_UPDATE_READY__ = true;
+  window.dispatchEvent(new Event("MELO_APP_UPDATE_READY"));
+  true;
+`;
+// 웹은 이 표시가 있을 때만 시작 탭으로 연다
+const APP_ENTRY_SCRIPT = `
+  window.__MELO_APP_ENTRY__ = true;
+`;
 
 function isAllowedWebProtocol(protocol: string) {
   return protocol === "https:" || (__DEV__ && protocol === "http:");
@@ -67,9 +86,14 @@ type AppWebViewScreenProps = {
   path?: string;
   currentTab?: AppTabName;
   chatBackRequestKey?: number;
+  // 떠 있는 탭바가 가리는 화면 아래 높이. 웹은 탭 첫 화면의 아래 여백에 쓴다
+  tabBarInset?: number;
   onTabBarVisibilityChange?: (hidden: boolean) => void;
   onFeatureGuardEnabledChange?: (enabled: boolean) => void;
   onOptionalTabsChange?: (tabs: OptionalTabName[] | null) => void;
+  onTabConfigChange?: (config: AppTabConfig) => void;
+  // 웹에 더 돌아갈 화면이 없을 때(NAVIGATION_BACK) 할 일. 없으면 네이티브 화면을 되돌리고, 그것도 없으면 앱을 닫는다
+  onRootBack?: () => void;
 };
 
 type WebViewOpenWindowEvent = Parameters<NonNullable<WebViewProps["onOpenWindow"]>>[0];
@@ -79,6 +103,9 @@ type WebViewShouldStartLoadEvent = Parameters<
 type WebViewLoadProgressEvent = Parameters<NonNullable<WebViewProps["onLoadProgress"]>>[0];
 type WebViewLoadErrorEvent = Parameters<NonNullable<WebViewProps["onError"]>>[0];
 type WebViewHttpErrorEvent = Parameters<NonNullable<WebViewProps["onHttpError"]>>[0];
+type WebViewProcessTerminatedEvent =
+  | Parameters<NonNullable<WebViewProps["onContentProcessDidTerminate"]>>[0]
+  | Parameters<NonNullable<WebViewProps["onRenderProcessGone"]>>[0];
 type WebViewLoadError = {
   description: string;
   detail: string | null;
@@ -295,10 +322,12 @@ function createNativeBackRequestScript() {
   });
 }
 
-function createAppForegroundEventScript() {
+// fromBackground: 백그라운드에서 돌아왔는지 (iOS 알림 센터 · 권한 팝업 같은 inactive에서 돌아온 것과 구분)
+function createAppForegroundEventScript(fromBackground: boolean) {
   const serializedEventName = JSON.stringify(APP_FOREGROUND_EVENT_NAME);
   const serializedDetail = JSON.stringify({
     foregroundedAt: Date.now(),
+    fromBackground,
   });
 
   return `
@@ -323,9 +352,13 @@ function normalizeInset(inset: number) {
   return Math.max(0, Math.round(inset * 100) / 100);
 }
 
-function createSafeAreaSyncScript(topInset: number, bottomInset: number) {
+function createSafeAreaSyncScript(topInset: number, bottomInset: number, tabBarInset?: number) {
   const normalizedTopInset = normalizeInset(topInset);
   const normalizedBottomInset = normalizeInset(bottomInset);
+  const tabBarInsetScript =
+    tabBarInset === undefined
+      ? ""
+      : `root.style.setProperty("--native-tab-bar-inset", "${normalizeInset(tabBarInset)}px");`;
 
   return `
     (function () {
@@ -333,6 +366,7 @@ function createSafeAreaSyncScript(topInset: number, bottomInset: number) {
       if (!root) return;
       root.style.setProperty("--native-safe-area-top", "${normalizedTopInset}px");
       root.style.setProperty("--native-safe-area-bottom", "${normalizedBottomInset}px");
+      ${tabBarInsetScript}
     })();
   `;
 }
@@ -366,15 +400,17 @@ export default function AppWebViewScreen({
   path,
   currentTab,
   chatBackRequestKey,
+  tabBarInset,
   onTabBarVisibilityChange,
   onFeatureGuardEnabledChange,
   onOptionalTabsChange,
+  onTabConfigChange,
+  onRootBack,
 }: AppWebViewScreenProps) {
   const webViewRef = useRef<WebView>(null);
   const [apiRequests] = useState(createBridgeRequestRegistry);
   const appStateRef = useRef(AppState.currentState);
   const initialTabUrlRef = useRef<string | null>(null);
-  const canGoBackRef = useRef(false);
   const didLoadOnceRef = useRef(false);
   const didInitializeTabPathSyncRef = useRef(false);
   const hasWebViewLoadErrorRef = useRef(false);
@@ -384,11 +420,16 @@ export default function AppWebViewScreen({
   const latestWebPathRef = useRef<string | null>(null);
   const tabBarHiddenByPathRef = useRef(false);
   const tabBarHiddenByWebRef = useRef(false);
+  const lastProcessTerminatedAtRef = useRef<number | null>(null);
   const [webViewKey, setWebViewKey] = useState(0);
+  // 탭 화면에 들어온 뒤 첫 웹 문서가 다 뜰 때까지만 앱 진입으로 알린다.
+  // 웹뷰 프로세스가 죽어 다시 띄울 때 진입으로 보면 보던 탭에서 시작 탭으로 넘어가 버린다
+  const [isEntryLoadPending, setIsEntryLoadPending] = useState(true);
   const [isInitialWebViewLoading, setIsInitialWebViewLoading] = useState(true);
   const [webViewLoadError, setWebViewLoadError] = useState<WebViewLoadError | null>(null);
   const insets = useSafeAreaInsets();
   const navigation = useNavigation();
+  const { isUpdatePending } = Updates.useUpdates();
   const isTabWebView = Boolean(currentTab);
   const normalizedTabPath = useMemo(() => normalizeTabPath(path), [path]);
   const webAppOrigin = getWebAppOrigin();
@@ -401,12 +442,15 @@ export default function AppWebViewScreen({
 
   const webViewSource = useMemo(() => ({ uri: targetUrl }), [targetUrl]);
   const safeAreaSyncScript = useMemo(
-    () => createSafeAreaSyncScript(insets.top, insets.bottom),
-    [insets.bottom, insets.top],
+    () => createSafeAreaSyncScript(insets.top, insets.bottom, tabBarInset),
+    [insets.bottom, insets.top, tabBarInset],
   );
   const injectedScriptBeforeContentLoaded = useMemo(
-    () => `${safeAreaSyncScript}${isTabWebView ? pathChangeBridgeScript : ""}true;`,
-    [isTabWebView, safeAreaSyncScript],
+    () =>
+      `${safeAreaSyncScript}${isTabWebView ? pathChangeBridgeScript : ""}${
+        isTabWebView && isEntryLoadPending ? APP_ENTRY_SCRIPT : ""
+      }true;`,
+    [isEntryLoadPending, isTabWebView, safeAreaSyncScript],
   );
 
   const applyTabBarVisibility = useCallback(
@@ -512,11 +556,11 @@ export default function AppWebViewScreen({
     return didLoadOnceRef.current && pendingTabPathRef.current === null;
   }, []);
 
-  const dispatchAppForegroundToWeb = useCallback(() => {
+  const dispatchAppForegroundToWeb = useCallback((fromBackground: boolean) => {
     if (!didLoadOnceRef.current) return;
     if (hasWebViewLoadErrorRef.current) return;
 
-    webViewRef.current?.injectJavaScript(createAppForegroundEventScript());
+    webViewRef.current?.injectJavaScript(createAppForegroundEventScript(fromBackground));
   }, []);
 
   const flushPendingTabPathSync = useCallback(() => {
@@ -556,7 +600,7 @@ export default function AppWebViewScreen({
       const didEnterForeground = previousState !== "active" && nextState === "active";
       if (!didEnterForeground) return;
 
-      dispatchAppForegroundToWeb();
+      dispatchAppForegroundToWeb(previousState === "background");
     });
 
     return () => {
@@ -615,16 +659,25 @@ export default function AppWebViewScreen({
             isHidden?: boolean;
             tab?: unknown;
             optionalTabs?: unknown;
+            tabs?: unknown;
             documentStarted?: boolean;
           };
           context?: { href?: string };
         };
+
+        if (rawData.type === "NAVIGATION_BACK" && onRootBack) {
+          onRootBack();
+          return;
+        }
 
         if (rawData.type === "TAB_CONFIG_SET") {
           if (!isTabWebView) return;
 
           const optionalTabs = normalizeOptionalTabs(rawData.payload?.optionalTabs);
           if (optionalTabs !== null) onOptionalTabsChange?.(optionalTabs);
+
+          const tabConfig = normalizeTabConfig(rawData.payload?.tabs);
+          if (tabConfig !== null) onTabConfigChange?.(tabConfig);
           return;
         }
 
@@ -678,6 +731,8 @@ export default function AppWebViewScreen({
       isTabWebView,
       onFeatureGuardEnabledChange,
       onOptionalTabsChange,
+      onRootBack,
+      onTabConfigChange,
       rememberTabWebHref,
       syncTabBarVisibility,
       syncTabStateFromUrl,
@@ -687,7 +742,6 @@ export default function AppWebViewScreen({
 
   const onNavigationStateChange = useCallback(
     (navState: WebViewNavigation) => {
-      canGoBackRef.current = navState.canGoBack;
       rememberTabWebHref(navState.url);
 
       if (canSyncAfterInitialLoad()) {
@@ -702,28 +756,28 @@ export default function AppWebViewScreen({
 
     const backSubscription = BackHandler.addEventListener("hardwareBackPress", () => {
       if (!navigation.isFocused()) return false;
+      if (!didLoadOnceRef.current) return false;
 
-      if (isTabWebView) {
-        if (!didLoadOnceRef.current) return false;
-
-        webViewRef.current?.injectJavaScript(createNativeBackRequestScript());
-        return true;
-      }
-
-      if (!canGoBackRef.current) return false;
-
-      webViewRef.current?.goBack();
+      // 탭이 아닌 화면(회원가입 등)도 웹에 맡긴다. 웹이 화면 안 모달을 먼저 닫고 쌓인 화면을 되돌리며,
+      // 더 돌아갈 화면이 없으면 앱에 뒤로가기를 넘긴다(NAVIGATION_BACK)
+      webViewRef.current?.injectJavaScript(createNativeBackRequestScript());
       return true;
     });
 
     return () => {
       backSubscription.remove();
     };
-  }, [isTabWebView, navigation]);
+  }, [navigation]);
 
   useEffect(() => {
     webViewRef.current?.injectJavaScript(`${safeAreaSyncScript}true;`);
   }, [safeAreaSyncScript]);
+
+  useEffect(() => {
+    if (!isUpdatePending) return;
+
+    webViewRef.current?.injectJavaScript(APP_UPDATE_READY_SCRIPT);
+  }, [isUpdatePending]);
 
   const onLoadProgress = useCallback((event: WebViewLoadProgressEvent) => {
     if (event.nativeEvent.progress >= 1) {
@@ -739,11 +793,17 @@ export default function AppWebViewScreen({
     }
 
     didLoadOnceRef.current = true;
+    setIsEntryLoadPending(false);
     webViewRef.current?.injectJavaScript(`${safeAreaSyncScript}true;`);
+
+    // 다운로드가 웹 로드보다 먼저 끝난 경우에도 웹이 알 수 있도록 다시 전달한다
+    if (isUpdatePending) {
+      webViewRef.current?.injectJavaScript(APP_UPDATE_READY_SCRIPT);
+    }
 
     if (!isTabWebView) return;
     flushPendingTabPathSync();
-  }, [flushPendingTabPathSync, isTabWebView, safeAreaSyncScript]);
+  }, [flushPendingTabPathSync, isTabWebView, isUpdatePending, safeAreaSyncScript]);
 
   const onLoadError = useCallback((event: WebViewLoadErrorEvent) => {
     const error = formatWebViewLoadError(event);
@@ -752,6 +812,14 @@ export default function AppWebViewScreen({
     setIsInitialWebViewLoading(false);
     setWebViewLoadError(error);
     console.warn("[WebView] load failed", event.nativeEvent);
+
+    const { code, description } = event.nativeEvent;
+    Sentry.captureMessage("WebView load failed", {
+      level: "warning",
+      tags: { webview_error_code: String(code) },
+      contexts: { webview: { description } },
+      fingerprint: ["webview-load-failed", Platform.OS, String(code)],
+    });
   }, []);
 
   const onHttpError = useCallback((event: WebViewHttpErrorEvent) => {
@@ -762,6 +830,13 @@ export default function AppWebViewScreen({
     setIsInitialWebViewLoading(false);
     setWebViewLoadError(error);
     console.warn("[WebView] http error", event.nativeEvent);
+
+    const { statusCode } = event.nativeEvent;
+    Sentry.captureMessage("WebView HTTP error", {
+      level: "error",
+      tags: { webview_status: String(statusCode) },
+      fingerprint: ["webview-http-error", String(statusCode)],
+    });
   }, []);
 
   const retryWebViewLoad = useCallback(() => {
@@ -774,6 +849,36 @@ export default function AppWebViewScreen({
     setIsInitialWebViewLoading(true);
     setWebViewKey((key) => key + 1);
   }, [apiRequests, isTabWebView, normalizedTabPath]);
+
+  // 웹 화면 프로세스가 죽은 웹뷰는 흰 화면으로 남고 다시 쓸 수 없어서 새로 띄운다
+  const onWebViewProcessTerminated = useCallback((event: WebViewProcessTerminatedEvent) => {
+    const now = Date.now();
+    const lastTerminatedAt = lastProcessTerminatedAtRef.current;
+    lastProcessTerminatedAtRef.current = now;
+    const isRepeated =
+      lastTerminatedAt !== null && now - lastTerminatedAt < WEBVIEW_PROCESS_RESTART_WINDOW_MS;
+
+    Sentry.captureMessage("WebView content process terminated", {
+      level: "error",
+      tags: { webview_recovery: isRepeated ? "stopped" : "restarted" },
+      contexts: {
+        webview: {
+          didCrash: "didCrash" in event.nativeEvent ? event.nativeEvent.didCrash : undefined,
+        },
+      },
+    });
+
+    // 새로 띄우자마자 또 죽으면 반복되지 않게 오류 화면에서 멈춘다
+    if (isRepeated) {
+      apiRequests.cancelAll();
+      hasWebViewLoadErrorRef.current = true;
+      setIsInitialWebViewLoading(false);
+      setWebViewLoadError(WEBVIEW_PROCESS_TERMINATED_ERROR);
+      return;
+    }
+
+    retryWebViewLoad();
+  }, [apiRequests, retryWebViewLoad]);
 
   const openExternalUrl = useCallback(async (targetUrl: string) => {
     try {
@@ -848,6 +953,8 @@ export default function AppWebViewScreen({
         onLoadEnd={onLoadEnd}
         onError={onLoadError}
         onHttpError={onHttpError}
+        onContentProcessDidTerminate={onWebViewProcessTerminated}
+        onRenderProcessGone={onWebViewProcessTerminated}
         onNavigationStateChange={onNavigationStateChange}
         onShouldStartLoadWithRequest={onShouldStartLoadWithRequest}
         allowsBackForwardNavigationGestures={false}

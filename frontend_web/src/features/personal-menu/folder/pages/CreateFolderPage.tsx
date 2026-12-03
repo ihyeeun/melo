@@ -30,6 +30,7 @@ import {
   useStackflowBackHandler,
 } from "@/shared/navigation/stackflowNavigation";
 
+// screen: DIET-03-002, DIET-03-003
 export default function CreateFolderPage() {
   const navigate = useNavigate();
   const folderId = useFolderDraftFolderId();
@@ -43,7 +44,7 @@ export default function CreateFolderPage() {
   const { mutate: upsertFolder, isPending: isUpsertFolderPending } = useUpsertFolderMutation({
     onSuccess: () => {
       clearDraft();
-      toast.success(isEditMode ? "폴더가 수정되었어요" : "폴더가 저장되었어요");
+      toast.success(isEditMode ? "폴더를 수정했어요" : "폴더를 만들었어요");
       navigateBack({
         fallbackTo: PATH.MEAL_RECORD_ADD_SEARCH,
         skipBackHandler: true,
@@ -51,7 +52,7 @@ export default function CreateFolderPage() {
     },
     onError: (error) => {
       if (isRequestAbortError(error)) return;
-      toast.warning("폴더 저장에 실패했어요", "잠시 후 다시 시도해주세요.");
+      toast.error("폴더를 저장하지 못했어요", "잠시 후 다시 시도해주세요");
     },
   });
   const canSubmit = folderName.trim().length > 0 && selectedMenus.length > 0;
@@ -189,7 +190,7 @@ export default function CreateFolderPage() {
           fullWidth
           disabled={!canSubmit || isUpsertFolderPending}
         >
-          {isUpsertFolderPending ? "저장 중" : isEditMode ? "수정하기" : "저장하기"}
+          {isUpsertFolderPending ? "저장 중…" : isEditMode ? "수정하기" : "저장하기"}
         </Button>
       </footer>
     </section>

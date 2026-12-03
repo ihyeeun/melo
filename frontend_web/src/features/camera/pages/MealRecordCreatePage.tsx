@@ -1,4 +1,5 @@
 import { useActivity } from "@stackflow/react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { CameraLoading } from "@/features/camera/components/CameraLoading";
@@ -13,18 +14,26 @@ import {
   getAnalyticsErrorMessage,
   getCameraCaptureErrorFeedback,
   getCapturedImagePreviewSrc,
+  getNoFoodDetectedFeedback,
   getRecognitionErrorFeedback,
+  getRecordFailureReason,
+  getScanKind,
   isCameraCaptureCancelled,
+  trackRejectedImageScan,
 } from "@/features/camera/utils/cameraCapture";
+import { getMealDetail } from "@/features/meal-record/api/mealDetail";
 import {
   MAX_MEAL_RECORD_MENUS,
-  MEAL_RECORD_MENU_LIMIT_MESSAGE,
+  MEAL_RECORD_MENU_LIMIT_FILLED_MESSAGE,
 } from "@/features/meal-record/constants/menu.constants";
-import { useTodayMealRecordRegisterMutation } from "@/features/meal-record/hooks/mutations/useTodayMealRecordMutation";
+import {
+  menuQueryKeys,
+  writeMenuDetailCache,
+} from "@/features/meal-record/hooks/queries/menuCache";
 import {
   formatMenuDraftKey,
   type MenuDraftType,
-  useMenuDraftPrepareRegisterRequest,
+  useMenuDraftApplyRecognizedMenus,
   useMenuDraftStore,
 } from "@/features/meal-record/stores/menuDraft.store";
 import { getMealType, getSafeDateKey } from "@/features/meal-record/utils/mealRecord.queryParams";
@@ -32,14 +41,10 @@ import { PATH } from "@/router/path";
 import { getMealRecordPath } from "@/router/pathHelpers";
 import { track } from "@/shared/analytics/analytics";
 import { EVENT_NAME } from "@/shared/analytics/analytics.constants";
-import { trackScanMenuSave } from "@/shared/analytics/menuSaveEvent.util";
-import {
-  trackNutritionLabelScanFail,
-  trackNutritionLabelScanStart,
-  trackNutritionLabelScanSuccess,
-} from "@/shared/analytics/nutritionLabelEvents";
+import { trackScanFail, trackScanStart, trackScanSuccess } from "@/shared/analytics/scanEvents";
 import { requestNativeCameraCapture } from "@/shared/api/bridge/nativeBridge";
 import { captureScreenRequestScope, type ScreenRequestScope } from "@/shared/api/screenRequests";
+import type { MenuSimpleResponseDto } from "@/shared/api/types/api.response.dto";
 import { PageHeader } from "@/shared/commons/header/PageHeader";
 import { CheckButtonModal } from "@/shared/commons/modals/CheckButtonModal";
 import { toast } from "@/shared/commons/toast/toast";
@@ -49,16 +54,29 @@ import {
   useNavigate,
   useSearchParams,
 } from "@/shared/navigation/stackflowNavigation";
+import type { MealRecordTransferPreview } from "@/shared/types/mealRecordTransfer";
 
 const MEAL_RECORD_CAMERA_LOADING_DESCRIPTION = {
   FOOD: "음식을 분석하고 있어요",
-  NUTRITION_LABEL: "영양 성분을 확인하고 있어요",
+  NUTRITION_LABEL: "영양성분을 확인하고 있어요",
 } as const;
-
-const MEAL_RECORD_NUTRITION_LABEL_SCAN_SOURCE = "diary_nutrition_camera";
 
 type CapturedImage = Awaited<ReturnType<typeof requestNativeCameraCapture>>;
 
+function toMenuPreview(menu: MenuSimpleResponseDto): MealRecordTransferPreview {
+  return {
+    id: menu.id,
+    name: menu.name,
+    brand: menu.brand,
+    unit_quantity: menu.unit_quantity,
+    calories: menu.calories,
+    weight: menu.weight ?? undefined,
+    unit: menu.unit,
+    data_source: menu.data_source,
+  };
+}
+
+// screen: DIET-02-006
 export default function MealRecordCreatePage() {
   const navigate = useNavigate();
   const { id: screenId, isActive: isScreenActive } = useActivity();
@@ -77,12 +95,12 @@ export default function MealRecordCreatePage() {
 
   const { mutateAsync: uploadFoodImage } = useCreateMealRecordByFoodImageMutation();
   const { mutateAsync: uploadNutritionLabelImage } = useCreateMenuByNutritionLabelImageMutation();
-  const { mutateAsync: mealRegisterAsync } = useTodayMealRecordRegisterMutation();
 
   const dateKey = getSafeDateKey(searchParams.get("date"));
   const mealType = getMealType(searchParams.get("mealType"));
   const draftKey = formatMenuDraftKey(dateKey, mealType);
-  const prepareRegisterRequest = useMenuDraftPrepareRegisterRequest();
+  const applyRecognizedMenus = useMenuDraftApplyRecognizedMenus();
+  const queryClient = useQueryClient();
 
   const returnFromCameraPage = useCallback(() => {
     navigateBack({ fallbackTo: getMealRecordPath(dateKey, mealType) });
@@ -114,12 +132,9 @@ export default function MealRecordCreatePage() {
         screen.assertActive();
 
         if (!imageData?.menu_ids?.length) {
-          track(EVENT_NAME.FOOD_SCAN_FAIL, {
-            reason: "사진에서 음식을 찾을 수 없어요.",
-            source: "meal_record_camera",
-          });
+          trackScanFail("food", { source: "diet", reason: "no_food" });
           setCapturedPreviewSrc(null);
-          setCaptureErrorFeedback(getRecognitionErrorFeedback("FOOD"));
+          setCaptureErrorFeedback(getNoFoodDetectedFeedback(capturedImage.imageFrom));
           return;
         }
         const currentDraft = useMenuDraftStore.getState().drafts[draftKey];
@@ -145,40 +160,49 @@ export default function MealRecordCreatePage() {
         }
 
         hasRecognitionSucceeded = true;
-        track(EVENT_NAME.FOOD_SCAN_SUCCESS, {
-          source: "meal_record_camera",
-        });
+        trackScanSuccess(
+          "food",
+          "diet",
+          imageData.menu_ids.map((id, index) => ({
+            menu_id: id,
+            menu_name: imageData.menu_names[index],
+          })),
+        );
 
-        if (menusById.size > MAX_MEAL_RECORD_MENUS) {
-          toast.warning(MEAL_RECORD_MENU_LIMIT_MESSAGE);
-          setCapturedPreviewSrc(null);
-          setIsUploading(false);
-          returnFromCameraPage();
-          return;
-        }
+        // 100개를 넘으면 이미 담긴 음식부터, 인식된 순서대로 100개까지만 담는다
+        const recognizedMenus = Array.from(menusById.values());
+        const isOverMenuLimit = recognizedMenus.length > MAX_MEAL_RECORD_MENUS;
+        const nextMenus = recognizedMenus.slice(0, MAX_MEAL_RECORD_MENUS);
 
-        const registerRequest = prepareRegisterRequest({
-          dateKey,
-          mealType,
-          menus: Array.from(menusById.values()),
+        // 식사 기록 상세에 보여 줄 음식 정보(칼로리 등)를 받아 둔다. 이미 담겨 있던 음식은 정보가 있다
+        const shownMenuIds = new Set([
+          ...(currentDraft?.existingMenus ?? []).map((menu) => menu.id),
+          ...Object.keys(currentDraft?.previewsById ?? {}).map(Number),
+        ]);
+        const newMenuDetails = await Promise.all(
+          nextMenus
+            .filter((menu) => !shownMenuIds.has(menu.id))
+            .map((menu) =>
+              queryClient.fetchQuery({
+                queryKey: menuQueryKeys.detail(menu.id),
+                queryFn: async () =>
+                  writeMenuDetailCache(queryClient, await getMealDetail(menu.id)),
+              }),
+            ),
+        );
+        screen.assertActive();
+
+        // 바로 저장하지 않고 담아 두기만 한다. 저장은 식사 기록 상세의 [완료하기] 때 한다
+        applyRecognizedMenus({
+          key: draftKey,
+          menus: nextMenus,
+          previews: newMenuDetails.map(toMenuPreview),
           image: imageData.image_url,
         });
 
-        await mealRegisterAsync(registerRequest, {
-          onSuccess: () => {
-            trackScanMenuSave({
-              menus: registerRequest.menu_ids?.map((id) => ({
-                menu_id: id,
-                menu_name: menusById.get(id)?.name,
-              })),
-              source: "home_tab",
-              scanType: "photo",
-            });
-          },
-        });
-
-        screen.assertActive();
-        toast.success("촬영한 사진의 메뉴가 기록되었어요.");
+        if (isOverMenuLimit) {
+          toast.warning(MEAL_RECORD_MENU_LIMIT_FILLED_MESSAGE);
+        }
         navigateBackToPathOrPushFromRoot({
           animate: false,
           to: getMealRecordPath(dateKey, mealType),
@@ -186,46 +210,30 @@ export default function MealRecordCreatePage() {
       } catch (error) {
         if (!screen.isActive()) return;
         if (!hasRecognitionSucceeded) {
-          track(EVENT_NAME.FOOD_SCAN_FAIL, {
-            reason: getAnalyticsErrorMessage(error, "음식 메뉴 분석에 실패했어요."),
-            source: "meal_record_camera",
-          });
+          trackScanFail("food", { source: "diet", reason: getRecordFailureReason(error) });
         }
         setCapturedPreviewSrc(null);
-        setCaptureErrorFeedback(getRecognitionErrorFeedback("FOOD", error));
+        setCaptureErrorFeedback(getRecognitionErrorFeedback(error, capturedImage.imageFrom));
       }
     },
-    [
-      dateKey,
-      draftKey,
-      mealRegisterAsync,
-      mealType,
-      prepareRegisterRequest,
-      returnFromCameraPage,
-      uploadFoodImage,
-    ],
+    [applyRecognizedMenus, dateKey, draftKey, mealType, queryClient, uploadFoodImage],
   );
 
   const handleNutritionLabelImage = useCallback(
     async (capturedImage: CapturedImage, screen: ScreenRequestScope) => {
-      trackNutritionLabelScanStart({ source: MEAL_RECORD_NUTRITION_LABEL_SCAN_SOURCE });
-
       let imageData: Awaited<ReturnType<typeof uploadNutritionLabelImage>>;
       try {
         imageData = await uploadNutritionLabelImage(capturedImage);
         screen.assertActive();
       } catch (error) {
         if (!screen.isActive()) return;
-        trackNutritionLabelScanFail(
-          getAnalyticsErrorMessage(error, "영양성분표 분석에 실패했어요."),
-          { source: MEAL_RECORD_NUTRITION_LABEL_SCAN_SOURCE },
-        );
+        trackScanFail("label", { source: "diet", reason: getRecordFailureReason(error) });
         setCapturedPreviewSrc(null);
-        setCaptureErrorFeedback(getRecognitionErrorFeedback("NUTRITION_LABEL", error));
+        setCaptureErrorFeedback(getRecognitionErrorFeedback(error, capturedImage.imageFrom));
         return;
       }
 
-      trackNutritionLabelScanSuccess({ source: MEAL_RECORD_NUTRITION_LABEL_SCAN_SOURCE });
+      trackScanSuccess("label", "diet");
 
       const rawDateKey = searchParams.get("date");
       const rawMealType = searchParams.get("mealType");
@@ -240,8 +248,6 @@ export default function MealRecordCreatePage() {
           mealType: rawMealType ?? undefined,
         },
       });
-
-      toast.success("영양성분표 분석이 완료되었어요.");
     },
     [createNutritionLabelRegisterPath, navigate, searchParams, uploadNutritionLabelImage],
   );
@@ -256,7 +262,6 @@ export default function MealRecordCreatePage() {
     let capturedImage: CapturedImage;
     try {
       setIsOpeningCamera(true);
-      track(EVENT_NAME.CAMERA_START, { source: "home_tab" });
       capturedImage = await requestNativeCameraCapture({
         mode: MODE.FOOD,
         selectableModes: [MODE.FOOD, MODE.NUTRITION],
@@ -267,14 +272,17 @@ export default function MealRecordCreatePage() {
       if (!screen.isActive()) return;
       setIsOpeningCamera(false);
       if (isCameraCaptureCancelled(error)) {
-        track(EVENT_NAME.CAMERA_CANCEL, { source: "home_tab" });
         returnFromCameraPage();
         return;
       }
-      track(EVENT_NAME.FOOD_SCAN_FAIL, {
-        reason: getAnalyticsErrorMessage(error, "카메라를 실행하지 못했어요"),
-        source: "home_tab",
-      });
+      if (
+        !trackRejectedImageScan(error, { source: "diet", mode: MODE.FOOD, imageFrom: "camera" })
+      ) {
+        track(EVENT_NAME.CAMERA_FAIL, {
+          reason: getAnalyticsErrorMessage(error, "카메라를 실행하지 못했어요"),
+          source: "diet",
+        });
+      }
       setCapturedPreviewSrc(null);
       setCaptureErrorFeedback(getCameraCaptureErrorFeedback(error));
       return;
@@ -285,6 +293,10 @@ export default function MealRecordCreatePage() {
     if (selectedMode !== MODE.FOOD && selectedMode !== MODE.NUTRITION) {
       return;
     }
+    trackScanStart(getScanKind(selectedMode), {
+      source: "diet",
+      imageFrom: capturedImage.imageFrom ?? "camera",
+    });
 
     setCapturedPreviewSrc(getCapturedImagePreviewSrc(capturedImage));
     setLoadingDescription(MEAL_RECORD_CAMERA_LOADING_DESCRIPTION[selectedMode]);
@@ -336,6 +348,7 @@ export default function MealRecordCreatePage() {
         <main className={styles.main} />
       )}
 
+      {/* screen: DIET-02-008_modal-analysis-failed, DIET-02-008_modal-invalid-image */}
       <CheckButtonModal
         open={captureErrorFeedback !== null}
         onOpenChange={handleCaptureErrorModalOpenChange}

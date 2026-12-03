@@ -25,6 +25,7 @@ import { toast } from "@/shared/commons/toast/toast";
 import { navigateBack } from "@/shared/navigation/stackflowNavigationController";
 import { useSelectedDateKey } from "@/shared/stores/selectedDate.store";
 
+// screen: REC-02-003
 export default function WaterIntakeRecordPage() {
   const selectdate = useSelectedDateKey();
   const [editedWaterAmount, setEditedWaterAmount] = useState<number>();
@@ -34,6 +35,8 @@ export default function WaterIntakeRecordPage() {
   const { data: recordWaterIntake, isPending: isWaterIntakePending } =
     useGetWaterIntakeQuery(selectdate);
   const waterAmount = editedWaterAmount ?? recordWaterIntake?.water_intake ?? 0;
+  // 컵 크기를 정한 적 없으면(서버 값 없음·0) 200ml로 본다
+  const currentCupSize = recordWaterIntake?.cup_size || WATER_CUP_SIZE.DEFAULT;
   const { mutate: updateWaterIntake } = useRegisterWaterIntakeMutation({
     onSuccess: () => {
       toast.success("물 섭취를 기록했어요");
@@ -58,7 +61,7 @@ export default function WaterIntakeRecordPage() {
     if (!cupSize) return;
     if (!Number.isInteger(cupSize)) return toast.warning("컵 용량은 정수로 입력해주세요");
     if (cupSize > WATER_CUP_SIZE.MAX || cupSize < WATER_CUP_SIZE.MIN)
-      return toast.warning("50~1000ml까지 설정할 수 있어요");
+      return toast.warning("컵 용량은 50~1,000ml 사이로 입력해주세요");
 
     updateCupSizeMutation(cupSize);
     setIsSheetOpen(false);
@@ -73,12 +76,6 @@ export default function WaterIntakeRecordPage() {
       <PageHeader title="물 섭취 기록" onBack={() => navigateBack()} />
 
       <main className={`main ${styles.content}`}>
-        <h2 className="title-m-medium text-primary">
-          오늘 물을 얼마나 마셨는지
-          <br />
-          기록해주세요
-        </h2>
-
         <section className={styles.recordSection}>
           <WaterIntakeGlass amountMl={waterAmount} />
 
@@ -89,7 +86,7 @@ export default function WaterIntakeRecordPage() {
             }}
             min={mlToLiter(WATER_INTAKE_SIZE.MIN)}
             max={mlToLiter(WATER_INTAKE_SIZE.MAX)}
-            step={mlToLiter(recordWaterIntake?.cup_size ?? 100)}
+            step={mlToLiter(currentCupSize)}
             fractionDigits={2}
             format={{ minimumFractionDigits: 2 }}
             unit={"L"}
@@ -115,13 +112,13 @@ export default function WaterIntakeRecordPage() {
           <button
             type="button"
             onClick={() => {
-              setCupAmount(recordWaterIntake?.cup_size ?? 50);
+              setCupAmount(currentCupSize);
               setIsSheetOpen(true);
             }}
             className={styles.sheetOpenButton}
           >
             <p className="body-s-medium text-tertiary">
-              내가 마시는 한 컵 크기 : {recordWaterIntake?.cup_size}ml
+              내가 마시는 한 컵 크기 {currentCupSize} ml
             </p>
             <SystemIcon name="chevron-right" size={12} />
           </button>
@@ -134,6 +131,7 @@ export default function WaterIntakeRecordPage() {
         </Button>
       </footer>
 
+      {/* screen: REC-02-003_modal-cup-size */}
       <BottomSheet
         isOpen={isSheetOpen}
         onClose={() => {
@@ -172,12 +170,6 @@ function SkeletonPage() {
       <PageHeader title="물 섭취 기록" />
 
       <main className={`main ${styles.content}`}>
-        <h2 className="title-m-medium text-primary">
-          오늘 물을 얼마나 마셨는지
-          <br />
-          기록해주세요
-        </h2>
-
         <section className={styles.skeletonContent}>
           <Skeleton width={230} height={320} />
           <Skeleton width={"80%"} height={60} />

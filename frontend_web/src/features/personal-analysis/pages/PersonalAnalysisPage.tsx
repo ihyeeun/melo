@@ -3,8 +3,13 @@ import type { UseQueryResult } from "@tanstack/react-query";
 
 import { LineChart } from "@/features/personal-analysis/components/LineChart";
 import { usePersonalAnalysisByModeQuery } from "@/features/personal-analysis/hooks/queries/usePersonalAnalysis.query";
+import {
+  useIsMenstrualPhaseVisible,
+  useSetMenstrualPhaseVisible,
+} from "@/features/personal-analysis/stores/menstrualPhaseSetting.store";
 import styles from "@/features/personal-analysis/styles/PersonalAnalysisPage.module.css";
 import { getAnalysisRange } from "@/features/personal-analysis/utils/analysisRange.util";
+import { useGetProfileQuery } from "@/features/profile/hooks/queries/useProfileQuery";
 import { PATH } from "@/router/path";
 import { track } from "@/shared/analytics/analytics";
 import { EVENT_NAME } from "@/shared/analytics/analytics.constants";
@@ -17,14 +22,16 @@ import { Skeleton } from "@/shared/commons/skeleton/Skeleton";
 import { isFreeUserGuardEnabled } from "@/shared/guards/featureGuard";
 import { navigate } from "@/shared/navigation/stackflowNavigation";
 import { formatDotDate, getTodayFormatDateKey } from "@/shared/utils/dateFormat";
-import { formatDisplayNumber } from "@/shared/utils/numberFormat";
 
 type AnalysisCardProps<M extends RecentAnalysisMode> = {
   query: UseQueryResult<RecentAnalysisResponseDto[M][]>;
 };
 
+// screen: ANA-01-001
 export default function PersonalAnalysisPage() {
   const isFree = isFreeUserGuardEnabled();
+  const { data: profile } = useGetProfileQuery();
+  const isFemale = profile?.gender === 1;
   const today = getTodayFormatDateKey();
   const deficitQuery = usePersonalAnalysisByModeQuery({ date: today, mode: "deficit" });
   const intakeQuery = usePersonalAnalysisByModeQuery({ date: today, mode: "intake" });
@@ -49,6 +56,7 @@ export default function PersonalAnalysisPage() {
         <span className="body-xs-regular text-tertiary">
           {startDate} ~ {endDate}
         </span>
+        {isFemale && <MenstrualPhaseToggle />}
       </div>
 
       <ScrollFogArea className={`main ${styles.content}`}>
@@ -56,15 +64,15 @@ export default function PersonalAnalysisPage() {
         <IntakeCard query={intakeQuery} />
         <BurnedCard query={burnedQuery} />
         <WeightCard query={weightQuery} />
+        {/* 그래프 4개 모두 기록이 없으면 숨기고, 기록이 있으면 유료 사용자에게만 탭바 위에 고정 */}
         <div className={styles.actionAnchor}>
-          {!isFree && (
+          {!isFree && hasAnalysisData && (
             <Button
-              disabled={!hasAnalysisData}
               onClick={() => {
                 navigate(PATH.AI_CHAT, { state: { type: "management-pattern-analysis" } });
                 track(EVENT_NAME.CLICK_MANAGEMENT_PATTERN_ANALYSIS);
               }}
-              variant={!hasAnalysisData ? "disabled" : "outlined"}
+              variant="outlined"
               fullWidth
               className={styles.coachButton}
             >
@@ -74,6 +82,28 @@ export default function PersonalAnalysisPage() {
         </div>
       </ScrollFogArea>
     </div>
+  );
+}
+
+// 그래프 배경에 생리 주기를 표시할지. 여성에게만 보이고, 기본은 꺼져 있다
+function MenstrualPhaseToggle() {
+  const isVisible = useIsMenstrualPhaseVisible();
+  const setVisible = useSetMenstrualPhaseVisible();
+
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={isVisible}
+      data-checked={isVisible}
+      className={styles.menstrualPhaseToggle}
+      onClick={() => setVisible(!isVisible)}
+    >
+      <span className="body-xs-regular text-secondary">생리 주기</span>
+      <span className={styles.switch}>
+        <span className={styles.switchThumb} />
+      </span>
+    </button>
   );
 }
 
@@ -96,7 +126,9 @@ function DeficitCard({ query }: AnalysisCardProps<"deficit">) {
               기초대사량을 포함한 <br />총 소모 칼로리를 기준으로 계산해요
             </InfoPopover>
           </div>
-          <p className="body-s-regular text-primary">섭취한 칼로리와 소모한 칼로리의 차이예요</p>
+          {!isEmpty && (
+            <p className="body-s-regular text-primary">섭취한 칼로리와 소모한 칼로리의 차이예요</p>
+          )}
         </div>
         <div className={styles.graphArea}>
           <LineChart<"deficit"> chartData={deficit} valueKey="calorie_deficit" />
@@ -105,7 +137,7 @@ function DeficitCard({ query }: AnalysisCardProps<"deficit">) {
       {isEmpty && (
         <div className={styles.emptyOverlay} role="status">
           <p className={`body-l-medium text-secondary ${styles.emptyText}`}>
-            최근 30일 내 기록이 없습니다
+            최근 30일 기록이 없어요
           </p>
         </div>
       )}
@@ -118,9 +150,9 @@ function IntakeCard({ query }: AnalysisCardProps<"intake">) {
 
   const averageKcal =
     intake && intake.length > 0
-      ? formatDisplayNumber(
+      ? Math.round(
           intake.reduce((sum, value) => sum + value.intake_calories, 0) / intake.length,
-        )
+        ).toLocaleString("ko-KR")
       : 0;
 
   if (isPending) return <SkeletonChart title={title} />;
@@ -133,7 +165,9 @@ function IntakeCard({ query }: AnalysisCardProps<"intake">) {
       <div data-isEmpty={isEmpty} className={styles.blur}>
         <div className={styles.titleGroup}>
           <h3 className="title-m-semi text-primary">{title}</h3>
-          <p className="body-s-regular text-primary">하루 평균 {averageKcal}kcal 섭취했어요</p>
+          {!isEmpty && (
+            <p className="body-s-regular text-primary">하루 평균 {averageKcal}kcal 섭취했어요</p>
+          )}
         </div>
         <div className={styles.graphArea}>
           <LineChart<"intake"> chartData={intake} valueKey="intake_calories" />
@@ -142,7 +176,7 @@ function IntakeCard({ query }: AnalysisCardProps<"intake">) {
       {isEmpty && (
         <div className={styles.emptyOverlay} role="status">
           <p className={`body-l-medium text-secondary ${styles.emptyText}`}>
-            최근 30일 내 기록이 없습니다
+            최근 30일 기록이 없어요
           </p>
         </div>
       )}
@@ -161,9 +195,9 @@ function BurnedCard({ query }: AnalysisCardProps<"burned">) {
 
   const averageBurned =
     burned && burned.length > 0
-      ? formatDisplayNumber(
+      ? Math.round(
           burned.reduce((sum, value) => sum + value.total_burned_calories, 0) / burned.length,
-        )
+        ).toLocaleString("ko-KR")
       : 0;
 
   if (isPending) return <SkeletonChart title={title} />;
@@ -176,7 +210,9 @@ function BurnedCard({ query }: AnalysisCardProps<"burned">) {
       <div data-isEmpty={isEmpty} className={styles.blur}>
         <div className={styles.titleGroup}>
           <h3 className="title-m-semi text-primary">{title}</h3>
-          <p className="body-s-regular text-primary">하루 평균 {averageBurned}kcal 소모했어요</p>
+          {!isEmpty && (
+            <p className="body-s-regular text-primary">하루 평균 {averageBurned}kcal 소모했어요</p>
+          )}
         </div>
         <Tabs.Root defaultValue="total_burned_calories">
           <Tabs.List className={styles.tabList}>
@@ -196,7 +232,7 @@ function BurnedCard({ query }: AnalysisCardProps<"burned">) {
       {isEmpty && (
         <div className={styles.emptyOverlay} role="status">
           <p className={`body-l-medium text-secondary ${styles.emptyText}`}>
-            최근 30일 내 기록이 없습니다
+            최근 30일 기록이 없어요
           </p>
         </div>
       )}
@@ -219,7 +255,9 @@ function WeightCard({ query }: AnalysisCardProps<"weight">) {
       <div data-isEmpty={isEmpty} className={styles.blur}>
         <div className={styles.titleGroup}>
           <h3 className="title-m-semi text-primary">{title}</h3>
-          <p className="body-s-regular text-primary">최근 체중은 {recentBodyWeight}kg이에요</p>
+          {!isEmpty && (
+            <p className="body-s-regular text-primary">최근 체중은 {recentBodyWeight}kg이에요</p>
+          )}
         </div>
         <div className={styles.graphArea}>
           <LineChart<"weight"> chartData={bodyWeight} valueKey="weight" />
@@ -228,7 +266,7 @@ function WeightCard({ query }: AnalysisCardProps<"weight">) {
       {isEmpty && (
         <div className={styles.emptyOverlay} role="status">
           <p className={`body-l-medium text-secondary ${styles.emptyText}`}>
-            최근 30일 내 기록이 없습니다
+            최근 30일 기록이 없어요
           </p>
         </div>
       )}

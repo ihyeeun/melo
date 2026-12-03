@@ -45,6 +45,9 @@ const SYSTEM_ICON_SRC = {
   refresh: "/icons/system-icons/refresh.svg",
   bubble: "/icons/system-icons/bubble.svg",
   "arrow-up": "/icons/system-icons/arrow-up.svg",
+  "location-searching": "/icons/system-icons/location-searching.svg",
+  "hourglass-empty": "/icons/system-icons/hourglass-empty.svg",
+  "melo-verified": "/icons/system-icons/melo-verified.svg",
 } as const;
 
 export type SystemIconName = keyof typeof SYSTEM_ICON_SRC;

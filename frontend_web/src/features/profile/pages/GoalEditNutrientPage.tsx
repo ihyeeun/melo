@@ -4,7 +4,6 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { calendarKeys } from "@/features/calendar/hooks/queries/calendar.queryKey";
 import { registerWeight } from "@/features/home/api/todayRecord.api";
 import { queryKeys as homeQueryKeys } from "@/features/home/hooks/queries/todayRecord.queryKey";
-import { useRecommendNutrientMutation } from "@/features/onboarding/hooks/mutations/useRecommendMutation";
 import {
   updateActivity,
   updateBirthYear,
@@ -17,33 +16,35 @@ import {
   updateWeight,
 } from "@/features/profile/api/profile";
 import {
+  getRatioRecommendationKey,
   hasNutrientTotal,
   isRatioChanged,
+  roundRecommendedRatio,
+  toTargetRatio,
   validateStartPlan,
 } from "@/features/profile/goalEdit.model";
+import { useRecommendNutrientMutation } from "@/features/profile/hooks/mutations/useRecommendMutation";
 import { queryKeys } from "@/features/profile/hooks/queries/queryKey";
 import { useGetProfileQuery } from "@/features/profile/hooks/queries/useProfileQuery";
 import {
   useEnsureGoalEditFlow,
   useFinishGoalEditFlow,
   useGoalEditDraft,
+  useGoalEditFlowStore,
   useGoalEditHasActiveFlow,
   useGoalEditInitialDraft,
+  useSetGoalEditRecommendationBasis,
   useUpdateGoalEditDraft,
 } from "@/features/profile/stores/goalEditFlow.store";
 import styles from "@/features/profile/styles/GoalEditPage.module.css";
 import { PATH } from "@/router/path";
-import { track } from "@/shared/analytics/analytics";
-import { EVENT_NAME } from "@/shared/analytics/analytics.constants";
 import { isRequestAbortError } from "@/shared/api/requestCancellation";
-import type {
-  ProfileResponseDto,
-  WeightStepsResponseDto,
-} from "@/shared/api/types/api.response.dto";
+import type { WeightStepsResponseDto } from "@/shared/api/types/api.response.dto";
 import { Button } from "@/shared/commons/button/Button";
 import { PageHeader } from "@/shared/commons/header/PageHeader";
 import { SystemIcon } from "@/shared/commons/icon/SystemIcon";
 import NumberField from "@/shared/commons/input/NumberField";
+import { CheckButtonModal } from "@/shared/commons/modals/CheckButtonModal";
 import { toast } from "@/shared/commons/toast/toast";
 import { resetStackflow, useNavigate } from "@/shared/navigation/stackflowNavigation";
 import { getTodayFormatDateKey } from "@/shared/utils/dateFormat";
@@ -65,13 +66,41 @@ function roundToPrecision(value: number) {
 
 function formatRoundedValue(value?: number) {
   if (value === undefined || Number.isNaN(value)) return "--";
-  return Math.round(value).toString();
+  return Math.round(value).toLocaleString("ko-KR");
 }
 
 function isAllowedNutrientInput(nextInputValue: string) {
   return NUTRIENT_INPUT_PATTERN.test(nextInputValue);
 }
 
+type GoalUpdateTask = {
+  run: () => Promise<unknown>;
+  // 처음 값이 없던 항목은 되돌릴 수 없다
+  undo?: () => Promise<unknown>;
+};
+
+// 저장한 순서의 반대로 처음 값을 다시 저장한다. 하나라도 되돌리지 못하면 false
+async function rollbackGoalUpdateTasks(tasks: GoalUpdateTask[]) {
+  let isRolledBack = true;
+
+  for (const task of [...tasks].reverse()) {
+    if (!task.undo) {
+      isRolledBack = false;
+      continue;
+    }
+
+    try {
+      await task.undo();
+    } catch (error) {
+      isRolledBack = false;
+      console.error("Failed to rollback goal update", error);
+    }
+  }
+
+  return isRolledBack;
+}
+
+// screen: PRF-01-005
 export default function GoalEditNutrientPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -82,7 +111,9 @@ export default function GoalEditNutrientPage() {
   const ensureGoalEditFlow = useEnsureGoalEditFlow();
   const finishGoalEditFlow = useFinishGoalEditFlow();
   const updateDraft = useUpdateGoalEditDraft();
+  const setRecommendationBasis = useSetGoalEditRecommendationBasis();
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isNutrientTotalModalOpen, setIsNutrientTotalModalOpen] = useState(false);
   const visibleDraft = hasActiveFlow || isSubmitting ? draft : null;
   const hasEditedNutrientsRef = useRef(false);
   const {
@@ -120,29 +151,41 @@ export default function GoalEditNutrientPage() {
 
     let cancelled = false;
     hasEditedNutrientsRef.current = false;
+    const basisKey = getRatioRecommendationKey(requestPayload);
 
     recommendNutrient(requestPayload, {
       onSuccess: (nutrient) => {
         if (cancelled || hasEditedNutrientsRef.current) return;
+        // 계산에 들어가는 값(목표 칼로리 등)이 그대로면 지금 비율(저장된 값 · 직접 고친 값)을 유지한다
+        if (useGoalEditFlowStore.getState().recommendationBasis.ratio === basisKey) return;
 
-        updateDraft({ carbs: nutrient.carbs, protein: nutrient.protein, fat: nutrient.fat });
+        const [carbs, protein, fat] = roundRecommendedRatio([
+          nutrient.carbs,
+          nutrient.protein,
+          nutrient.fat,
+        ]);
+        updateDraft({ carbs, protein, fat });
+        setRecommendationBasis({ ratio: basisKey });
       },
       onError: (error) => {
         if (isRequestAbortError(error)) return;
         if (cancelled) return;
 
-        toast.warning("추천 비율을 불러오지 못했어요", "탄단지 비율을 직접 입력해주세요.");
+        toast.error("추천 비율을 불러오지 못했어요", "탄단지 비율을 직접 입력해주세요");
       },
     });
 
     return () => {
       cancelled = true;
     };
-  }, [recommendNutrient, requestPayload, updateDraft]);
+  }, [recommendNutrient, requestPayload, setRecommendationBasis, updateDraft]);
 
   const handleNutrientChange = (nutrientType: NutrientType, value?: number) => {
     hasEditedNutrientsRef.current = true;
     updateDraft({ [nutrientType]: value });
+    if (visibleDraft) {
+      setRecommendationBasis({ ratio: getRatioRecommendationKey(visibleDraft) });
+    }
   };
 
   const handleBack = () => {
@@ -166,111 +209,87 @@ export default function GoalEditNutrientPage() {
       return;
     }
 
-    if (!hasNutrientTotal(visibleDraft)) {
-      toast.show({
-        title: "탄단지 비율의 합을 100으로 맞춰주세요",
-        type: "error",
-        position: "bottom",
-        timeout: 3000,
-      });
+    if (!hasNutrientTotal(toTargetRatio(visibleDraft))) {
+      setIsNutrientTotalModalOpen(true);
       return;
     }
 
     const today = getTodayFormatDateKey();
-    const updateTasks: Array<() => Promise<ProfileResponseDto>> = [];
+    // 항목마다 API가 따로라, 중간에 실패하면 앞서 저장한 항목을 처음 값으로 되돌려 전부 저장되거나 전부 안 되게 한다
+    const updateTasks: GoalUpdateTask[] = [];
+    const pushFieldTask = <T,>(
+      next: T | undefined,
+      initial: T | undefined,
+      update: (value: T) => Promise<unknown>,
+    ) => {
+      if (next === undefined || next === initial) return;
+      updateTasks.push({
+        run: () => update(next),
+        undo: initial === undefined ? undefined : () => update(initial),
+      });
+    };
 
-    if (visibleDraft.gender !== undefined && visibleDraft.gender !== initialDraft.gender) {
-      updateTasks.push(() => updateGender(visibleDraft.gender!));
-    }
+    pushFieldTask(visibleDraft.gender, initialDraft.gender, updateGender);
+    pushFieldTask(visibleDraft.birthYear, initialDraft.birthYear, updateBirthYear);
+    pushFieldTask(visibleDraft.height, initialDraft.height, updateHeight);
+    pushFieldTask(visibleDraft.weight, initialDraft.weight, updateWeight);
+    pushFieldTask(visibleDraft.activity, initialDraft.activity, updateActivity);
+    pushFieldTask(visibleDraft.goal, initialDraft.goal, updateGoal);
+    pushFieldTask(visibleDraft.target_weight, initialDraft.target_weight, updateTargetWeight);
+    pushFieldTask(visibleDraft.target_calories, initialDraft.target_calories, updateTargetCalories);
 
-    if (visibleDraft.birthYear !== undefined && visibleDraft.birthYear !== initialDraft.birthYear) {
-      updateTasks.push(() => updateBirthYear(visibleDraft.birthYear!));
-    }
-
-    if (visibleDraft.height !== undefined && visibleDraft.height !== initialDraft.height) {
-      updateTasks.push(() => updateHeight(visibleDraft.height!));
-    }
-
-    if (visibleDraft.weight !== undefined && visibleDraft.weight !== initialDraft.weight) {
-      updateTasks.push(async () => {
-        const nextWeight = visibleDraft.weight!;
-        const previousWeight = initialDraft.weight;
-        const updatedProfile = await updateWeight(nextWeight);
-
-        try {
-          await registerWeight({ date: today, weight: nextWeight });
-        } catch (error) {
-          if (isRequestAbortError(error)) throw error;
-          console.error("Failed to register updated weight", error);
-
-          if (previousWeight !== undefined) {
-            try {
-              await updateWeight(previousWeight);
-            } catch (rollbackError) {
-              if (isRequestAbortError(rollbackError)) throw rollbackError;
-              console.error("Failed to rollback profile weight", rollbackError);
-            }
-          }
-
-          throw error;
-        }
-
-        queryClient.setQueryData<WeightStepsResponseDto>(
-          homeQueryKeys.bodyStats(today),
-          (previous) => ({
-            weight: nextWeight,
-            steps: previous?.steps ?? 0,
-          }),
-        );
-        await queryClient.invalidateQueries({
-          queryKey: calendarKeys.monthly.month({ date: today.slice(0, 7), mode: "weight" }),
-        });
-
-        return updatedProfile;
+    if (isRatioChanged(initialDraft, visibleDraft)) {
+      const { carbs, protein, fat } = initialDraft;
+      updateTasks.push({
+        run: () =>
+          updateTargetRatio([visibleDraft.carbs!, visibleDraft.protein!, visibleDraft.fat!]),
+        undo:
+          carbs === undefined || protein === undefined || fat === undefined
+            ? undefined
+            : () => updateTargetRatio([carbs, protein, fat]),
       });
     }
 
-    if (visibleDraft.activity !== undefined && visibleDraft.activity !== initialDraft.activity) {
-      updateTasks.push(() => updateActivity(visibleDraft.activity!));
+    // 체중 기록은 되돌릴 수 없어서 프로필 항목을 모두 저장한 뒤 마지막에 남긴다
+    if (visibleDraft.weight !== undefined && visibleDraft.weight !== initialDraft.weight) {
+      const nextWeight = visibleDraft.weight;
+      updateTasks.push({
+        run: async () => {
+          await registerWeight({ date: today, weight: nextWeight });
+
+          queryClient.setQueryData<WeightStepsResponseDto>(
+            homeQueryKeys.bodyStats(today),
+            (previous) => ({
+              weight: nextWeight,
+              steps: previous?.steps ?? 0,
+            }),
+          );
+          await queryClient.invalidateQueries({
+            queryKey: calendarKeys.monthly.month({ date: today.slice(0, 7), mode: "weight" }),
+          });
+        },
+      });
     }
 
-    if (visibleDraft.goal !== undefined && visibleDraft.goal !== initialDraft.goal) {
-      updateTasks.push(() => updateGoal(visibleDraft.goal!));
-    }
-
-    if (
-      visibleDraft.target_weight !== undefined &&
-      visibleDraft.target_weight !== initialDraft.target_weight
-    ) {
-      updateTasks.push(() => updateTargetWeight(visibleDraft.target_weight!));
-    }
-
-    if (
-      visibleDraft.target_calories !== undefined &&
-      visibleDraft.target_calories !== initialDraft.target_calories
-    ) {
-      updateTasks.push(() => updateTargetCalories(visibleDraft.target_calories!));
-    }
-
-    if (isRatioChanged(initialDraft, visibleDraft)) {
-      updateTasks.push(() =>
-        updateTargetRatio([visibleDraft.carbs!, visibleDraft.protein!, visibleDraft.fat!]),
-      );
-    }
-
+    // 바뀐 게 없으면 저장할 것 없이 끝내고 프로필로 돌아간다
     if (updateTasks.length === 0) {
-      toast.warning("변경된 내용이 없어요");
+      finishGoalEditFlow();
+      resetStackflow(PATH.PROFILE, {
+        animate: false,
+      });
       return;
     }
+
+    const completedTasks: GoalUpdateTask[] = [];
 
     try {
       setIsSubmitting(true);
 
       for (const task of updateTasks) {
-        await task();
+        await task.run();
+        completedTasks.push(task);
       }
 
-      track(EVENT_NAME.USER_PROFILE_UPDATED);
       toast.success("목표를 수정했어요");
       queryClient.invalidateQueries({
         queryKey: queryKeys.profile,
@@ -283,7 +302,18 @@ export default function GoalEditNutrientPage() {
     } catch (error) {
       if (isRequestAbortError(error)) return;
       console.error(error);
-      toast.warning("목표 수정에 실패했어요");
+
+      const isRolledBack = await rollbackGoalUpdateTasks(completedTasks);
+      if (isRolledBack) {
+        toast.error("목표를 수정하지 못했어요", "잠시 후 다시 시도해주세요");
+        return;
+      }
+
+      // 되돌리지 못한 항목이 있으면 서버 값을 다시 받아 프로필에 맞춘다
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.profile,
+      });
+      toast.error("목표를 수정하지 못했어요", "일부 항목만 저장됐을 수 있어요. 다시 확인해주세요.");
     } finally {
       setIsSubmitting(false);
     }
@@ -291,7 +321,7 @@ export default function GoalEditNutrientPage() {
 
   return (
     <div className={`${styles.page} page`}>
-      <PageHeader onBack={handleBack} />
+      <PageHeader title="목표 재설정" onBack={handleBack} />
 
       <main className="main">
         {isPending && !visibleDraft && <p>프로필 목표 정보를 불러오는 중입니다</p>}
@@ -306,7 +336,7 @@ export default function GoalEditNutrientPage() {
                   ? "추천 비율을 계산하고 있어요"
                   : isRecommendationError
                     ? "추천 비율을 불러오지 못했어요. 직접 입력해주세요"
-                    : "원하는대로 비율을 수정할 수 있어요"}
+                    : "원하는 대로 비율을 수정할 수 있어요"}
               </p>
             </section>
 
@@ -364,7 +394,7 @@ export default function GoalEditNutrientPage() {
 
               <article className={styles.macroTotalCard}>
                 <span className="body-l-medium text-tertiary">
-                  목표 칼로리 {visibleDraft.target_calories ?? "--"} kcal
+                  목표 칼로리 {visibleDraft.target_calories?.toLocaleString("ko-KR") ?? "--"} kcal
                 </span>
                 <span className="title-s-semi text-primary marginLeft">
                   총{" "}
@@ -387,16 +417,17 @@ export default function GoalEditNutrientPage() {
           variant={"default"}
           size="m"
         >
-          {isSubmitting ? "수정 중.." : "완료"}
+          {isSubmitting ? "수정 중…" : "완료"}
         </Button>
       </footer>
 
-      {/* <CheckButtonModal
+      {/* screen: PRF-01-005_modal-macro-ratio-error */}
+      <CheckButtonModal
         open={isNutrientTotalModalOpen}
         onOpenChange={setIsNutrientTotalModalOpen}
         title="영양소 비율 확인"
-        description="탄단지 비율의 합을 100으로 맞춰주세요"
-      /> */}
+        description="탄단지 비율의 합을 100%로 맞춰주세요"
+      />
     </div>
   );
 }

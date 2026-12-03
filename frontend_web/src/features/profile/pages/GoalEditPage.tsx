@@ -1,14 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { BirthYearSheet } from "@/features/profile/components/BirthYearSheet";
 import {
+  ACTIVITY_OPTIONS,
+  BODY_RANGE_MESSAGES,
+  BODY_VALUE_FRACTION_DIGITS,
+  BODY_VALUE_INTEGER_DIGITS,
+  GENDER_OPTIONS,
+  GOAL,
+  GOAL_OPTIONS,
+  type GoalEditDraft,
+  isGoalWeightRangeValid,
   isInRange,
   ONBOARDING_HEIGHT_RANGE,
   ONBOARDING_WEIGHT_RANGE,
-} from "@/features/onboarding/constants/inputRanges";
-import type { OnboardingData } from "@/features/onboarding/onboarding.types";
-import {
-  type GoalEditDraft,
-  isGoalWeightRangeValid,
   validateStartPlan,
 } from "@/features/profile/goalEdit.model";
 import { useGetProfileQuery } from "@/features/profile/hooks/queries/useProfileQuery";
@@ -26,11 +31,7 @@ import { PageHeader } from "@/shared/commons/header/PageHeader";
 import { SystemIcon } from "@/shared/commons/icon/SystemIcon";
 import { EditorInput } from "@/shared/commons/input/EditorInput";
 import NumberField from "@/shared/commons/input/NumberField";
-import {
-  getBirthYearRange,
-  isValidBirthYear,
-  makeYearOptions,
-} from "@/shared/commons/picker/yearOptions";
+import { getBirthYearPickerStart } from "@/shared/commons/picker/yearOptions";
 import { InfoPopover } from "@/shared/commons/popover/InfoPopover";
 import { Skeleton, SkeletonStatus } from "@/shared/commons/skeleton/Skeleton";
 import { toast } from "@/shared/commons/toast/toast";
@@ -67,61 +68,51 @@ const SUMMARY_FIELDS: SummaryField[] = [
   { id: "goalWeight", label: "목표 몸무게" },
 ];
 
-const ACTIVITY_OPTIONS = [
-  { title: "대부분 앉아서 생활해요", description: "하루에 4,000보 이하로 걸어요" },
-  { title: "가벼운 이동이 있어요", description: "하루에 4,000 ~ 7,500보 사이로 걸어요" },
-  { title: "움직이는 시간이 꽤 많아요", description: "하루에 7,500 ~ 12,000보 사이로 걸어요" },
-  { title: "가만히 있는 시간은 거의 없어요", description: "하루에 12,000보 이상 걸어요" },
-] as const;
-
-const ACTIVITY_LABELS = ACTIVITY_OPTIONS.map((activity) => activity.title);
-
-const GOAL_OPTIONS = [
-  { title: "다이어트", description: "체지방을 줄이고 싶어요" },
-  { title: "체중 유지", description: "지금의 몸무게를 유지하고 싶어요" },
-  { title: "근육 늘리기", description: "근육량을 늘리고 싶어요" },
-] as const;
-
-const GOAL_LABELS = GOAL_OPTIONS.map((goal) => goal.title);
-
 function formatDecimal(value?: number) {
   if (value === undefined) return "-";
   return Number.isInteger(value) ? value.toString() : value.toFixed(1);
 }
 
+const BODY_VALUE_INPUT_PATTERN = new RegExp(
+  `^\\d{0,${BODY_VALUE_INTEGER_DIGITS}}(?:\\.\\d{0,${BODY_VALUE_FRACTION_DIGITS}})?$`,
+);
+
+function isBodyValueInputAllowed(inputValue: string) {
+  return BODY_VALUE_INPUT_PATTERN.test(inputValue.trim());
+}
+
 function getSummaryValue(field: EditableField, draft: GoalEditDraft) {
   if (field === "gender") {
-    if (draft.gender === 0) return "남성";
-    if (draft.gender === 1) return "여성";
-    return "-";
+    return GENDER_OPTIONS.find((option) => option.value === draft.gender)?.label ?? "-";
   }
 
   if (field === "birthYear") {
-    return draft.birthYear !== undefined ? `${draft.birthYear}년` : "-";
+    return draft.birthYear !== undefined ? `${draft.birthYear} 년` : "-";
   }
 
   if (field === "height") {
-    return draft.height !== undefined ? `${formatDecimal(draft.height)}cm` : "-";
+    return draft.height !== undefined ? `${formatDecimal(draft.height)} cm` : "-";
   }
 
   if (field === "weight") {
-    return draft.weight !== undefined ? `${formatDecimal(draft.weight)}kg` : "-";
+    return draft.weight !== undefined ? `${formatDecimal(draft.weight)} kg` : "-";
   }
 
   if (field === "activity") {
-    return draft.activity !== undefined ? (ACTIVITY_LABELS[draft.activity] ?? "-") : "-";
+    return ACTIVITY_OPTIONS.find((option) => option.value === draft.activity)?.title ?? "-";
   }
 
   if (field === "goal") {
-    return draft.goal !== undefined ? (GOAL_LABELS[draft.goal] ?? "-") : "-";
+    return GOAL_OPTIONS.find((option) => option.value === draft.goal)?.title ?? "-";
   }
 
-  return draft.target_weight !== undefined ? `${formatDecimal(draft.target_weight)}kg` : "-";
+  return draft.target_weight !== undefined ? `${formatDecimal(draft.target_weight)} kg` : "-";
 }
 
+// screen: PRF-01-003
 export default function GoalEditPage() {
   const navigate = useNavigate();
-  const { data: profile, isPending } = useGetProfileQuery();
+  const { data: profile, isPending, isFetching, refetch } = useGetProfileQuery();
   const draft = useGoalEditDraft();
   const startGoalEditFlow = useStartGoalEditFlow();
   const updateDraft = useUpdateGoalEditDraft();
@@ -141,26 +132,28 @@ export default function GoalEditPage() {
 
   const visibleDraft = draft;
 
-  const updateSheetData = useCallback((patch: Partial<OnboardingData>) => {
+  const updateSheetData = useCallback((patch: Partial<GoalEditDraft>) => {
     setSheetData((previous) => ({ ...previous, ...patch }));
   }, []);
 
-  const birthYearRange = useMemo(() => getBirthYearRange(), []);
-  const birthYearDefault = useMemo(
-    () => Math.min(Math.max(2000, birthYearRange.min), birthYearRange.max),
-    [birthYearRange.max, birthYearRange.min],
-  );
-  const birthYearOptions = useMemo(
-    () =>
-      makeYearOptions({
-        from: birthYearRange.max,
-        count: birthYearRange.max - birthYearRange.min + 1,
-      }).map(String),
-    [birthYearRange.max, birthYearRange.min],
-  );
+  const [isBirthYearSheetOpen, setIsBirthYearSheetOpen] = useState(false);
+  const [pickerBirthYear, setPickerBirthYear] = useState(getBirthYearPickerStart);
 
   const openEditor = (field: EditableField) => {
-    if (!visibleDraft || field === "birthYear") return;
+    if (!visibleDraft) return;
+
+    if (field === "birthYear") {
+      setPickerBirthYear(getBirthYearPickerStart(visibleDraft.birthYear));
+      setIsBirthYearSheetOpen(true);
+      return;
+    }
+
+    // 체중 유지면 목표 몸무게는 현재 몸무게로 정해져 있어 따로 바꿀 수 없다
+    if (field === "goalWeight" && visibleDraft.goal === GOAL.MAINTAIN_WEIGHT) {
+      toast.info("체중 유지는 지금 몸무게가 목표예요");
+      return;
+    }
+
     setEditingField(field);
     setSheetData({ ...visibleDraft });
   };
@@ -187,7 +180,7 @@ export default function GoalEditPage() {
     editorInputRef.current?.focus();
   }, [editingField]);
 
-  const applyInstantSelection = (patch: Partial<OnboardingData>) => {
+  const applyInstantSelection = (patch: Partial<GoalEditDraft>) => {
     updateDraft(patch);
     closeEditor();
   };
@@ -208,7 +201,7 @@ export default function GoalEditPage() {
 
     if (editingField === "height") {
       if (!isInRange(sheetData.height, ONBOARDING_HEIGHT_RANGE.min, ONBOARDING_HEIGHT_RANGE.max)) {
-        toast.warning("키를 다시 확인해주세요");
+        toast.warning(BODY_RANGE_MESSAGES.height);
         return;
       }
 
@@ -219,7 +212,7 @@ export default function GoalEditPage() {
 
     if (editingField === "weight") {
       if (!isInRange(sheetData.weight, ONBOARDING_WEIGHT_RANGE.min, ONBOARDING_WEIGHT_RANGE.max)) {
-        toast.warning("현재 몸무게를 다시 확인해주세요");
+        toast.warning(BODY_RANGE_MESSAGES.weight);
         return;
       }
 
@@ -256,7 +249,7 @@ export default function GoalEditPage() {
     };
 
     if (!isGoalWeightRangeValid(nextDraft)) {
-      toast.warning("목표 몸무게를 다시 확인해주세요");
+      toast.warning(BODY_RANGE_MESSAGES.targetWeight);
       return;
     }
 
@@ -285,14 +278,9 @@ export default function GoalEditPage() {
     navigateBack();
   };
 
-  const currentBirthYear = visibleDraft?.birthYear;
-  const selectedBirthYear = isValidBirthYear(currentBirthYear)
-    ? currentBirthYear
-    : birthYearDefault;
-  const selectDefaultBirthYear = () => {
-    if (!isValidBirthYear(currentBirthYear)) {
-      updateDraft({ birthYear: birthYearDefault });
-    }
+  const confirmBirthYear = () => {
+    updateDraft({ birthYear: pickerBirthYear });
+    setIsBirthYearSheetOpen(false);
   };
   const editorTitle = SUMMARY_FIELDS.find((field) => field.id === editingField)?.label;
   const isInstantSelectEditor =
@@ -312,21 +300,16 @@ export default function GoalEditPage() {
       return (
         <section>
           <div className={styles.genderGrid}>
-            <SelectedCard
-              isSelected={sheetData.gender === 0}
-              className={styles.selectedCard}
-              setSelectedChange={() => applyInstantSelection({ gender: 0 })}
-            >
-              <p className={`body-l-medium text-secondary textCenter`}>남성</p>
-            </SelectedCard>
-
-            <SelectedCard
-              isSelected={sheetData.gender === 1}
-              className={styles.selectedCard}
-              setSelectedChange={() => applyInstantSelection({ gender: 1 })}
-            >
-              <p className={`body-l-medium text-secondary textCenter`}>여성</p>
-            </SelectedCard>
+            {GENDER_OPTIONS.map((option) => (
+              <SelectedCard
+                key={option.value}
+                isSelected={sheetData.gender === option.value}
+                className={styles.selectedCard}
+                setSelectedChange={() => applyInstantSelection({ gender: option.value })}
+              >
+                <p className={`body-l-medium text-secondary textCenter`}>{option.label}</p>
+              </SelectedCard>
+            ))}
           </div>
         </section>
       );
@@ -345,8 +328,8 @@ export default function GoalEditPage() {
             min={ONBOARDING_HEIGHT_RANGE.min}
             max={ONBOARDING_HEIGHT_RANGE.max}
             step={1}
-            blockOutOfRangeInput
-            fractionDigits={1}
+            integerDigits={BODY_VALUE_INTEGER_DIGITS}
+            fractionDigits={BODY_VALUE_FRACTION_DIGITS}
             unit="cm"
             clampOnChange={false}
             normalizeOnBlur={false}
@@ -364,7 +347,9 @@ export default function GoalEditPage() {
             min={ONBOARDING_WEIGHT_RANGE.min}
             max={ONBOARDING_WEIGHT_RANGE.max}
             step={0.1}
+            allowOutOfRange
             normalizeValue={toOneDecimalPlace}
+            isInputTextAllowed={isBodyValueInputAllowed}
             decrementAriaLabel="체중 0.1kg 감소"
             incrementAriaLabel="체중 0.1kg 증가"
             decrementIcon={<SystemIcon name="minus-circle" mode="image" size={28} />}
@@ -397,15 +382,13 @@ export default function GoalEditPage() {
     if (editingField === "activity") {
       return (
         <section>
-          {ACTIVITY_OPTIONS.map((activity, index) => (
+          {ACTIVITY_OPTIONS.map((activity) => (
             <SelectedCard
-              key={activity.title}
-              isSelected={sheetData.activity === index}
+              key={activity.value}
+              isSelected={sheetData.activity === activity.value}
               className={styles.segmentCard}
-              aria-pressed={sheetData.activity === index}
-              setSelectedChange={() =>
-                applyInstantSelection({ activity: index as OnboardingData["activity"] })
-              }
+              aria-pressed={sheetData.activity === activity.value}
+              setSelectedChange={() => applyInstantSelection({ activity: activity.value })}
             >
               <p className={`body-l-medium text-primary`}>{activity.title}</p>
               <p className={`body-s-regular text-secondary`}>{activity.description}</p>
@@ -418,15 +401,13 @@ export default function GoalEditPage() {
     if (editingField === "goal") {
       return (
         <section>
-          {GOAL_OPTIONS.map((goal, index) => (
+          {GOAL_OPTIONS.map((goal) => (
             <SelectedCard
-              key={goal.title}
-              isSelected={sheetData.goal === index}
+              key={goal.value}
+              isSelected={sheetData.goal === goal.value}
               className={styles.segmentCard}
-              aria-pressed={sheetData.goal === index}
-              setSelectedChange={() =>
-                applyInstantSelection({ goal: index as OnboardingData["goal"] })
-              }
+              aria-pressed={sheetData.goal === goal.value}
+              setSelectedChange={() => applyInstantSelection({ goal: goal.value })}
             >
               <p className={`body-l-medium text-primary`}>{goal.title}</p>
               <p className={`body-s-regular text-secondary`}>{goal.description}</p>
@@ -448,8 +429,8 @@ export default function GoalEditPage() {
           min={ONBOARDING_WEIGHT_RANGE.min}
           max={ONBOARDING_WEIGHT_RANGE.max}
           step={0.1}
-          fractionDigits={1}
-          blockOutOfRangeInput
+          integerDigits={BODY_VALUE_INTEGER_DIGITS}
+          fractionDigits={BODY_VALUE_FRACTION_DIGITS}
           unit="kg"
           clampOnChange={false}
           normalizeOnBlur={false}
@@ -460,60 +441,43 @@ export default function GoalEditPage() {
 
   const isFooterDisabled = !canStartPlan;
 
-  if (isPending) return <GoalEditSummarySkeleton />;
-  if (!visibleDraft) return <p>error</p>;
+  // 프로필을 받은 직후에는 수정 흐름을 시작하기 전이라 draft가 잠깐 비어 있다
+  const isPreparingDraft = !visibleDraft && (profile !== undefined || isFetching);
+  if (isPending || isPreparingDraft) return <GoalEditSummarySkeleton />;
+  if (!visibleDraft) {
+    return <GoalEditLoadFailed onBack={handleBack} onRetry={() => void refetch()} />;
+  }
 
   return (
     <div className={`${styles.page} page`}>
-      <PageHeader title="정보 및 목표 수정" onBack={handleBack} />
+      <PageHeader title="목표 재설정" onBack={handleBack} />
 
       <main className={`main ${styles.content}`}>
-        {SUMMARY_FIELDS.map((field) => {
-          const isBirthItem = field.id === "birthYear";
-
-          return (
-            <button
-              key={field.id}
-              type="button"
-              className={`${styles.editItem} ${isBirthItem ? styles.birthYearItem : ""}`}
-              onClick={() => openEditor(field.id)}
-            >
-              <span className={`body-l-medium text-primary`}>{field.label}</span>
-              <div className={styles.profileMeta}>
-                <span className={`body-l-regular text-tertiary`}>
-                  {getSummaryValue(field.id, visibleDraft)}
-                </span>
-                <SystemIcon name="chevron-right" className="text-secondary" size={16} />
-              </div>
-
-              {isBirthItem && (
-                <select
-                  className={styles.birthYearSelect}
-                  value={String(selectedBirthYear)}
-                  aria-label="출생 연도 선택"
-                  onFocus={selectDefaultBirthYear}
-                  onPointerDown={selectDefaultBirthYear}
-                  onChange={(event) => updateDraft({ birthYear: Number(event.target.value) })}
-                >
-                  {birthYearOptions.map((year) => (
-                    <option key={year} value={year}>
-                      {year}년
-                    </option>
-                  ))}
-                </select>
-              )}
-            </button>
-          );
-        })}
+        {SUMMARY_FIELDS.map((field) => (
+          <button
+            key={field.id}
+            type="button"
+            className={styles.editItem}
+            onClick={() => openEditor(field.id)}
+          >
+            <span className={`body-l-medium text-primary`}>{field.label}</span>
+            <div className={styles.profileMeta}>
+              <span className={`body-l-regular text-tertiary`}>
+                {getSummaryValue(field.id, visibleDraft)}
+              </span>
+              <SystemIcon name="chevron-right" className="text-secondary" size={16} />
+            </div>
+          </button>
+        ))}
       </main>
 
       <footer className={`footer`}>
         <div className={styles.planInfoAnchor}>
           <InfoPopover defaultOpen side="top" align="center" ariaLabel="수정한 정보 반영 안내">
             <p className={styles.planInfoMessage}>
-              수정한 정보는 새로운 식단 계획을 받아야
+              수정한 정보는
               <br />
-              목표 칼로리에 반영돼요
+              새로운 식단 계획을 받아야 반영돼요
             </p>
           </InfoPopover>
         </div>
@@ -528,6 +492,8 @@ export default function GoalEditPage() {
         </Button>
       </footer>
 
+      {/* screen: PRF-01-003_modal-gender, PRF-01-003_modal-height, PRF-01-003_modal-weight */}
+      {/* screen: PRF-01-003_modal-activity-level, PRF-01-003_modal-goal, PRF-01-003_modal-target-weight */}
       <BottomSheet
         isOpen={editingField !== null}
         onClose={closeEditor}
@@ -551,6 +517,29 @@ export default function GoalEditPage() {
           )}
         </div>
       </BottomSheet>
+
+      {/* screen: PRF-01-003_modal-birth */}
+      <BirthYearSheet
+        isOpen={isBirthYearSheetOpen}
+        value={pickerBirthYear}
+        onChange={setPickerBirthYear}
+        onConfirm={confirmBirthYear}
+        onClose={() => setIsBirthYearSheetOpen(false)}
+      />
+    </div>
+  );
+}
+
+function GoalEditLoadFailed({ onBack, onRetry }: { onBack: () => void; onRetry: () => void }) {
+  return (
+    <div className={`${styles.page} page`}>
+      <PageHeader title="목표 재설정" onBack={onBack} />
+      <main className={`main ${styles.loadFailed}`} role="alert">
+        <p className="body-l-medium text-tertiary">정보를 불러오지 못했어요</p>
+        <Button variant="outlined" size="s" onClick={onRetry}>
+          다시 시도
+        </Button>
+      </main>
     </div>
   );
 }

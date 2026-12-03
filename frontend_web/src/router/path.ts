@@ -31,12 +31,11 @@ export const PATH = {
   AI_CHAT: "/chat",
   CHAT_NUTRITION_REGISTER: "/chat/nutrition-register",
 
-  //Diary
-  DIARY: "/diary",
-
   // 식당
   RESTAURANT: "/restaurant",
   RESTAURANT_DETAIL: "/restaurant/detail",
+  RESTAURANT_MENU: "/restaurant/menu",
+  MAP: "/map",
 
   // 개인 분석
   PERSONAL_ANALYSIS: "/personal-analysis",

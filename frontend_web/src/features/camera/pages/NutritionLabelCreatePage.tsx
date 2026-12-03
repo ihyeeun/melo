@@ -2,6 +2,7 @@ import { useActivity } from "@stackflow/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { CameraLoading } from "@/features/camera/components/CameraLoading";
+import { MODE } from "@/features/camera/constants/camera.constant";
 import { useCreateMenuByNutritionLabelImageMutation } from "@/features/camera/hooks/mutations/useImageRecognitionMutation";
 import styles from "@/features/camera/styles/CameraPage.module.css";
 import {
@@ -9,12 +10,11 @@ import {
   getCameraCaptureErrorFeedback,
   getCapturedImagePreviewSrc,
   getRecognitionErrorFeedback,
+  getRecordFailureReason,
   isCameraCaptureCancelled,
+  trackRejectedImageScan,
 } from "@/features/camera/utils/cameraCapture";
-import {
-  getMealType,
-  getSafeDateKey,
-} from "@/features/meal-record/utils/mealRecord.queryParams";
+import { getMealType, getSafeDateKey } from "@/features/meal-record/utils/mealRecord.queryParams";
 import {
   buildMenuSelectionPathContext,
   getMenuSelectionPath,
@@ -24,12 +24,12 @@ import {
 } from "@/features/menu-selection/utils/menuSelectionRoutes";
 import { PATH } from "@/router/path";
 import { getMealSearchPath, getPathWithMeal } from "@/router/pathHelpers";
+import { trackScanFail, trackScanStart, trackScanSuccess } from "@/shared/analytics/scanEvents";
 import { requestNativeCameraCapture } from "@/shared/api/bridge/nativeBridge";
 import { captureScreenRequestScope } from "@/shared/api/screenRequests";
 import type { MealType } from "@/shared/api/types/api.dto";
 import { PageHeader } from "@/shared/commons/header/PageHeader";
 import { CheckButtonModal } from "@/shared/commons/modals/CheckButtonModal";
-import { toast } from "@/shared/commons/toast/toast";
 import {
   navigateBack,
   useLocation,
@@ -42,6 +42,7 @@ type NutritionLabelCreateLocationState = {
   mealType?: MealType;
 };
 
+// screen: DIET-02-006
 export default function NutrientCameraPage() {
   const navigation = useNavigate();
   const location = useLocation();
@@ -60,9 +61,7 @@ export default function NutrientCameraPage() {
     () => getMenuSelectionRouteContextFromSearchParams(searchParams),
     [searchParams],
   );
-  const dateKey = getSafeDateKey(
-    searchParams.get("date") ?? locationState.dateKey ?? null,
-  );
+  const dateKey = getSafeDateKey(searchParams.get("date") ?? locationState.dateKey ?? null);
   const mealType = getMealType(searchParams.get("mealType") ?? locationState.mealType ?? null);
   const menuSelectionContext = useMemo<MenuSelectionPathParams | null>(
     () =>
@@ -98,7 +97,7 @@ export default function NutrientCameraPage() {
     try {
       setIsOpeningCamera(true);
       capturedImage = await requestNativeCameraCapture({
-        mode: "NUTRITION_LABEL",
+        mode: MODE.NUTRITION,
       });
       screen.assertActive();
       setIsOpeningCamera(false);
@@ -109,16 +108,22 @@ export default function NutrientCameraPage() {
         returnFromCameraPage();
         return;
       }
+      trackRejectedImageScan(error, { source: "diet", mode: MODE.NUTRITION, imageFrom: "camera" });
       setCapturedPreviewSrc(null);
       setCaptureErrorFeedback(getCameraCaptureErrorFeedback(error));
       return;
     }
 
+    trackScanStart("label", { source: "diet", imageFrom: capturedImage.imageFrom ?? "camera" });
+
+    let hasRecognitionSucceeded = false;
     try {
       setCapturedPreviewSrc(getCapturedImagePreviewSrc(capturedImage));
       setIsUploading(true);
       const imageData = await uploadImage(capturedImage);
       screen.assertActive();
+      hasRecognitionSucceeded = true;
+      trackScanSuccess("label", "diet");
       const registerPath = menuSelectionContext?.target
         ? getMenuSelectionPath({
             path: PATH.NUTRIENT_ADD_REGISTER,
@@ -137,12 +142,13 @@ export default function NutrientCameraPage() {
           mealType,
         },
       });
-
-      toast.success("영양성분표 분석이 완료되었어요.");
     } catch (error) {
       if (!screen.isActive()) return;
+      if (!hasRecognitionSucceeded) {
+        trackScanFail("label", { source: "diet", reason: getRecordFailureReason(error) });
+      }
       setCapturedPreviewSrc(null);
-      setCaptureErrorFeedback(getRecognitionErrorFeedback("NUTRITION_LABEL", error));
+      setCaptureErrorFeedback(getRecognitionErrorFeedback(error, capturedImage.imageFrom));
     } finally {
       setIsUploading(false);
     }
@@ -181,16 +187,17 @@ export default function NutrientCameraPage() {
 
   return (
     <section className={styles.page}>
-      <PageHeader title="영양정보 촬영" onBack={returnFromCameraPage} />
+      <PageHeader title={isUploading ? "사진 분석" : "사진 촬영"} onBack={returnFromCameraPage} />
 
       {isOpeningCamera ? (
         <main className={styles.main} />
       ) : isUploading ? (
-        <CameraLoading description="영양 성분을 확인하고 있어요" previewSrc={capturedPreviewSrc} />
+        <CameraLoading description="영양성분을 확인하고 있어요" previewSrc={capturedPreviewSrc} />
       ) : (
         <main className={styles.main} />
       )}
 
+      {/* screen: DIET-02-008_modal-analysis-failed, DIET-02-008_modal-invalid-image */}
       <CheckButtonModal
         open={captureErrorFeedback !== null}
         onOpenChange={handleCaptureErrorModalOpenChange}

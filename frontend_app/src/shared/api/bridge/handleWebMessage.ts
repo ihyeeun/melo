@@ -1,13 +1,16 @@
 import type { RefObject } from "react";
 import type { WebView, WebViewMessageEvent } from "react-native-webview";
+import * as Sentry from "@sentry/react-native";
 import { CanceledError, isAxiosError, isCancel } from "axios";
 import Constants from "expo-constants";
 import { router } from "expo-router";
 import * as FileSystem from "expo-file-system/legacy";
 import { manipulateAsync, SaveFormat } from "expo-image-manipulator";
 import * as ImagePicker from "expo-image-picker";
+import * as Updates from "expo-updates";
 import * as WebBrowser from "expo-web-browser";
-import { BackHandler, Platform } from "react-native";
+import { BackHandler, Linking, Platform } from "react-native";
+import { clearLastLoginMethod } from "@/features/auth/store/lastLoginMethodStore";
 import { clearTokens } from "@/features/auth/store/tokenStore";
 import { apiClient } from "@/src/shared/api/apiClient";
 import { emitAuthExpired } from "@/src/shared/auth/authSessionEvents";
@@ -17,6 +20,7 @@ import {
   isNativeHapticType,
   triggerNativeHaptic,
 } from "@/src/shared/native/haptics";
+import { getCurrentLocation } from "@/src/shared/native/location";
 import { BridgeHandledError, isBridgeHandledError } from "./bridgeError";
 import { beginCameraCaptureSession } from "./cameraCaptureSession";
 import type {
@@ -51,7 +55,8 @@ const NORMALIZED_UPLOAD_IMAGE_QUALITY = 0.9;
 const NORMALIZED_UPLOAD_PRIMARY_FORMAT = SaveFormat.WEBP;
 const NORMALIZED_UPLOAD_FALLBACK_FORMAT = SaveFormat.JPEG;
 const DEFAULT_UPLOAD_FIELD_NAME = "file";
-const SESSION_TERMINATION_ENDPOINTS = new Set(["/commonAuth/signout", "/commonAuth/delete"]);
+const WITHDRAW_ENDPOINT = "/commonAuth/delete";
+const SESSION_TERMINATION_ENDPOINTS = new Set(["/commonAuth/signout", WITHDRAW_ENDPOINT]);
 const LOCAL_SESSION_CLEAR_ON_FAILURE_ENDPOINTS = new Set(["/commonAuth/signout"]);
 const CAMERA_CAPTURE_MODES = new Set<BridgeCameraCaptureMode>([
   "NUTRITION_LABEL",
@@ -386,7 +391,14 @@ async function uploadImageToServer(payload: BridgeImageUploadRequestPayload, sig
 
 async function capturePhotoFromCamera(payload?: BridgeCameraCaptureRequestPayload) {
   const captured = await beginCameraCaptureSession(payload);
-  return await normalizeCapturedImageSource(captured);
+  try {
+    return await normalizeCapturedImageSource(captured);
+  } catch (error) {
+    if (isBridgeHandledError(error)) {
+      error.detail = { ...error.detail, mode: captured.mode ?? null, imageFrom: captured.imageFrom };
+    }
+    throw error;
+  }
 }
 
 async function pickPhotoFromGallery(payload?: BridgeGalleryPickRequestPayload) {
@@ -405,7 +417,7 @@ async function pickPhotoFromGallery(payload?: BridgeGalleryPickRequestPayload) {
   });
 
   if (result.canceled) {
-    throw new BridgeHandledError("사진 선택이 취소되었어요.", 499, "GALLERY_PICK_CANCELLED");
+    throw new BridgeHandledError("사진 선택을 취소했어요", 499, "GALLERY_PICK_CANCELLED");
   }
 
   if (result.assets.length !== 1) {
@@ -488,6 +500,12 @@ function resolveAppDeviceInfo(): BridgeAppDeviceInfoPayload {
     appBuild: resolveBuildVersion(),
     osName: Platform.OS === "android" ? "android" : "ios",
     osVersion: resolveOsVersion(),
+    supportedFeatures: [
+      "OPEN_APP_SETTINGS",
+      "SIGN_UP_REDIRECT",
+      "LOCATION_CHECK_WITHOUT_PROMPT",
+      "SIGN_OUT_FROM_SIGN_UP",
+    ],
   };
 }
 
@@ -566,7 +584,12 @@ function isWebToAppMessage(value: unknown): value is WebToAppMessage {
     return value.payload.type === undefined || isNativeHapticType(value.payload.type);
   }
 
-  if (value.type === "APP_DEVICE_INFO_REQUEST") {
+  if (
+    value.type === "APP_DEVICE_INFO_REQUEST" ||
+    value.type === "APP_UPDATE_APPLY_REQUEST" ||
+    value.type === "APP_SETTINGS_OPEN_REQUEST" ||
+    value.type === "SIGN_UP_REDIRECT_REQUEST"
+  ) {
     return true;
   }
 
@@ -657,7 +680,45 @@ function isWebToAppMessage(value: unknown): value is WebToAppMessage {
     return typeof value.payload.startDate === "string" && typeof value.payload.endDate === "string";
   }
 
+  if (value.type === "LOCATION_REQUEST") {
+    if (value.payload === undefined) return true;
+    if (!isRecord(value.payload)) return false;
+
+    return (
+      value.payload.askPermission === undefined || typeof value.payload.askPermission === "boolean"
+    );
+  }
+
   return false;
+}
+
+// 숫자 id를 묶어야 같은 API의 실패가 한 이슈로 모인다
+function toEndpointPattern(url: string | undefined) {
+  return url?.split("?")[0].replace(/\/\d+(?=\/|$)/g, "/:id");
+}
+
+// 서버 장애(5xx)와 앱 안의 예상 못 한 오류만 기록한다. 4xx·네트워크 끊김·세션 만료는 정상 흐름이다
+function captureBridgeFailure(error: unknown, messageType: string | null) {
+  if (isBridgeHandledError(error)) return;
+
+  if (isAxiosError(error)) {
+    const status = error.response?.status;
+    if (status === undefined || status < 500) return;
+
+    const method = error.config?.method?.toUpperCase();
+    const endpoint = toEndpointPattern(error.config?.url);
+    Sentry.captureException(error, {
+      tags: { api_method: method, api_endpoint: endpoint, api_status: String(status) },
+      fingerprint: ["api-server-error", method ?? "", endpoint ?? "", String(status)],
+    });
+    return;
+  }
+
+  // apiClient가 세션을 끝내고 로그인 화면으로 보낸 경우다
+  const cause = error instanceof Error ? error.cause : undefined;
+  if (isAxiosError(cause) && cause.response?.status === 401) return;
+
+  Sentry.captureException(error, { tags: { bridge_message_type: messageType ?? undefined } });
 }
 
 export async function handleWebMessage(
@@ -666,6 +727,7 @@ export async function handleWebMessage(
   apiRequests: BridgeRequestRegistry,
 ) {
   let requestId = "unknown";
+  let messageType: string | null = null;
   let currentEndpoint: string | null = null;
 
   try {
@@ -673,6 +735,7 @@ export async function handleWebMessage(
     if (!isWebToAppMessage(rawMessage)) return;
     const message = rawMessage;
     requestId = message.id;
+    messageType = message.type;
 
     if (message.type === "API_CANCEL") {
       apiRequests.cancel(requestId);
@@ -706,6 +769,23 @@ export async function handleWebMessage(
         type: "API_RESPONSE",
         payload: result,
       });
+      return;
+    }
+
+    if (message.type === "APP_UPDATE_APPLY_REQUEST") {
+      await Updates.reloadAsync();
+      return;
+    }
+
+    // 위치 · 사진 권한을 거부한 사용자가 직접 켤 수 있게 휴대폰 설정의 멜로 화면을 연다
+    if (message.type === "APP_SETTINGS_OPEN_REQUEST") {
+      await Linking.openSettings();
+      return;
+    }
+
+    // 가입을 마치지 않은 계정은 회원가입으로 보낸다
+    if (message.type === "SIGN_UP_REDIRECT_REQUEST") {
+      router.replace("/(auth)/onboarding");
       return;
     }
 
@@ -743,6 +823,10 @@ export async function handleWebMessage(
 
         if (shouldEndSession) {
           await clearTokens();
+        }
+        // 로그인 화면의 "최근 로그인"은 로그아웃해도 남기고 탈퇴하면 지운다
+        if (currentEndpoint === WITHDRAW_ENDPOINT) {
+          await clearLastLoginMethod();
         }
 
         if (!controller.signal.aborted) {
@@ -808,7 +892,19 @@ export async function handleWebMessage(
       });
       return;
     }
+
+    if (message.type === "LOCATION_REQUEST") {
+      const result = await getCurrentLocation(message.payload);
+
+      sendToWeb(webViewRef, {
+        id: requestId,
+        type: "API_RESPONSE",
+        payload: result,
+      });
+      return;
+    }
   } catch (error) {
+    captureBridgeFailure(error, messageType);
     const shouldClearLocalSession = shouldClearLocalSessionOnFailure(currentEndpoint);
 
     if (isBridgeHandledError(error)) {
@@ -819,6 +915,7 @@ export async function handleWebMessage(
           message: error.message,
           statusCode: error.statusCode,
           error: error.errorCode,
+          ...error.detail,
         },
       });
       if (shouldClearLocalSession) {

@@ -1,13 +1,17 @@
+import { captureMessage } from "@sentry/react";
+
 import { createRequestAbortError } from "@/shared/api/requestCancellation";
 import { captureScreenRequestScope } from "@/shared/api/screenRequests";
 
 import type {
   ApiRequestPayload,
   AppDeviceInfoPayload,
+  AppFeature,
   AppTabName,
   AppToWebMessage,
   CameraCaptureRequestPayload,
   CameraCaptureResponsePayload,
+  CurrentLocationPayload,
   GalleryPickRequestPayload,
   HapticType,
   HealthPermissionResponsePayload,
@@ -15,8 +19,9 @@ import type {
   HealthStepsReadRequestPayload,
   ImageUploadRequestPayload,
   InAppBrowserOpenResponsePayload,
-  OptionalTabName,
+  LocationRequestPayload,
   WebToAppMessage,
+  WebToAppTabConfigSetMessage,
 } from "./nativeBridge.types";
 
 type PendingRequest = {
@@ -131,6 +136,31 @@ type SendRequestOptions = {
   timeoutMs?: number;
 };
 
+// 사용자가 고르거나 권한 팝업에서 고민하는 요청, 옛 앱이 답하지 않는 기기 정보 요청은 시간 초과가 정상이다
+const BRIDGE_TIMEOUT_EXPECTED_TYPES = new Set<WebToAppMessage["type"]>([
+  "CAMERA_CAPTURE_REQUEST",
+  "GALLERY_PICK_REQUEST",
+  "HEALTH_PERMISSION_REQUEST",
+  "LOCATION_REQUEST",
+  "APP_DEVICE_INFO_REQUEST",
+]);
+
+function captureBridgeTimeout(message: WebToAppMessage) {
+  if (BRIDGE_TIMEOUT_EXPECTED_TYPES.has(message.type)) return;
+
+  // 숫자 id를 묶어야 같은 API의 시간 초과가 한 이슈로 모인다
+  const endpoint =
+    message.type === "API_REQUEST"
+      ? message.payload.endpoint.replace(/\/\d+(?=\/|$)/g, "/:id")
+      : undefined;
+
+  captureMessage("Bridge request timed out", {
+    level: "warning",
+    tags: { bridge_message_type: message.type, bridge_endpoint: endpoint },
+    fingerprint: ["bridge-timeout", message.type, endpoint ?? ""],
+  });
+}
+
 function sendRequestToApp<T>(
   messageFactory: (id: string) => WebToAppMessage,
   options?: SendRequestOptions & { cancelNativeRequest?: boolean },
@@ -172,6 +202,7 @@ function sendRequestToApp<T>(
     timeoutId =
       timeoutMs > 0
         ? window.setTimeout(() => {
+            captureBridgeTimeout(message);
             cancel({
               message: "앱 응답 시간이 초과되었습니다.",
               statusCode: 408,
@@ -220,13 +251,13 @@ export function syncAppTab(tab: AppTabName) {
   });
 }
 
-export function syncAppOptionalTabs(optionalTabs: readonly OptionalTabName[]) {
+export function syncAppTabConfig(config: WebToAppTabConfigSetMessage["payload"]) {
   if (!isNativeApp()) return;
 
   postMessageToApp({
     id: generateRequestId(),
     type: "TAB_CONFIG_SET",
-    payload: { optionalTabs },
+    payload: config,
   });
 }
 
@@ -331,6 +362,49 @@ export function requestNativeAppDeviceInfo() {
   }));
 }
 
+export function requestNativeAppUpdateApply() {
+  if (!isNativeApp()) return;
+
+  postMessageToApp({
+    id: generateRequestId(),
+    type: "APP_UPDATE_APPLY_REQUEST",
+  });
+}
+
+let supportedAppFeaturesPromise: Promise<AppFeature[]> | null = null;
+
+// 앱이 지원하는 브리지 기능 목록. 앱 화면이 다시 열리기 전까지는 바뀌지 않아서 한 번만 묻는다
+export function getNativeAppSupportedFeatures(): Promise<AppFeature[]> {
+  if (!isNativeApp()) return Promise.resolve([]);
+
+  supportedAppFeaturesPromise ??= requestNativeAppDeviceInfo()
+    .then((deviceInfo) => deviceInfo.supportedFeatures ?? [])
+    .catch(() => {
+      supportedAppFeaturesPromise = null;
+      return [];
+    });
+
+  return supportedAppFeaturesPromise;
+}
+
+export function requestNativeAppSettingsOpen() {
+  if (!isNativeApp()) return;
+
+  postMessageToApp({
+    id: generateRequestId(),
+    type: "APP_SETTINGS_OPEN_REQUEST",
+  });
+}
+
+export function requestNativeSignUpRedirect() {
+  if (!isNativeApp()) return;
+
+  postMessageToApp({
+    id: generateRequestId(),
+    type: "SIGN_UP_REDIRECT_REQUEST",
+  });
+}
+
 export function requestNativeCameraCapture(payload?: CameraCaptureRequestPayload) {
   return sendRequestToApp<CameraCaptureResponsePayload>(
     (id) => ({
@@ -391,6 +465,15 @@ export function requestNativeHealthReadPermission() {
   return sendRequestToApp<HealthPermissionResponsePayload>((id) => ({
     id,
     type: "HEALTH_PERMISSION_REQUEST",
+  }));
+}
+
+// 권한 팝업에서 사용자가 고민하는 시간도 포함되므로 기본 타임아웃(1분)을 그대로 쓴다.
+export function requestNativeCurrentLocation(payload?: LocationRequestPayload) {
+  return sendRequestToApp<CurrentLocationPayload>((id) => ({
+    id,
+    type: "LOCATION_REQUEST",
+    payload,
   }));
 }
 

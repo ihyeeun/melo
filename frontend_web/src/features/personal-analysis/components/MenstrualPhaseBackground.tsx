@@ -7,6 +7,7 @@ import {
   calculateMenstrualPhaseDates,
   getMenstrualTypeFromPhase,
 } from "@/features/menstruation/utils/menstrualPhaseDatesCalculation.util";
+import { useIsMenstrualPhaseVisible } from "@/features/personal-analysis/stores/menstrualPhaseSetting.store";
 import { useGetProfileQuery } from "@/features/profile/hooks/queries/useProfileQuery";
 
 const PHASE_VIEW = {
@@ -14,11 +15,15 @@ const PHASE_VIEW = {
   follicular: { label: "난포기", fill: "var(--coral-100)" },
   ovulatory: { label: "배란기", fill: "var(--coral-50)" },
   luteal: { label: "황체기", fill: "var(--coral-100)" },
-  next_predicted: { label: "월경 예상", fill: "var(--coral-200)" },
-} satisfies Record<NonNullable<MenstrualStatus>, { label: string; fill: string }>;
+} satisfies Record<
+  Exclude<NonNullable<MenstrualStatus>, "next_predicted">,
+  { label: string; fill: string }
+>;
+
+type PhaseStatus = keyof typeof PHASE_VIEW;
 
 type PhaseRange = {
-  status: NonNullable<MenstrualStatus>;
+  status: PhaseStatus;
   startIndex: number;
   endIndex: number;
 };
@@ -26,24 +31,29 @@ type PhaseRange = {
 export function MenstrualPhaseBackground({ data }: { data: readonly { date: string }[] }) {
   const { data: profile } = useGetProfileQuery();
   const isFemale = profile?.gender === 1;
+  // 분석 화면 상단 토글로 켰을 때만 그린다. 꺼져 있으면 주기 정보도 불러오지 않는다
+  const isVisible = useIsMenstrualPhaseVisible();
   const { cycles, isLoading, isError } = useMenstrualPhase(data[data.length - 1].date, {
-    enabled: isFemale,
+    enabled: isFemale && isVisible,
     historyStartDate: data[0].date,
   });
   const plot = usePlotArea();
   const xScale = useXAxisScale();
 
-  if (!isFemale || isLoading || isError || !plot || !xScale) return null;
+  if (!isVisible || !isFemale || isLoading || isError || !plot || !xScale) return null;
 
   const ranges: PhaseRange[] = [];
   data.forEach(({ date }, index) => {
     const context = selectMenstrualCycleContext({ cycles, targetDate: date });
     const phaseDate = context ? calculateMenstrualPhaseDates(context, date) : null;
-    const status = getMenstrualTypeFromPhase({
+    const menstrualStatus = getMenstrualTypeFromPhase({
       targetDate: date,
       phaseDate: phaseDate ?? undefined,
     });
-    if (!status) return;
+    if (!menstrualStatus) return;
+    // 기록 없이 예상만 있는 월경 구간도 월경기로 칠한다 (월경 홈 진행 바와 같게)
+    const status: PhaseStatus =
+      menstrualStatus === "next_predicted" ? "menstrual_recorded" : menstrualStatus;
 
     const previous = ranges.at(-1);
     if (previous?.status === status && previous.endIndex === index - 1) {
@@ -81,9 +91,9 @@ export function MenstrualPhaseBackground({ data }: { data: readonly { date: stri
               {width > label.length * 12 && (
                 <text
                   x={(left + right) / 2}
-                  y={plot.y + 16}
+                  y={plot.y - 4}
                   textAnchor="middle"
-                  className="caption-m-medium text-secondary"
+                  className="caption-m-medium text-tertiary"
                   fill="currentColor"
                 >
                   {label}

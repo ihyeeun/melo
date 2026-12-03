@@ -1,6 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import type { FormEvent, ReactNode } from "react";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { useUpsertWorkoutRecordMutation } from "@/features/health/hooks/mutations/workout.mutation";
 import {
@@ -39,6 +39,7 @@ import { PageHeader } from "@/shared/commons/header/PageHeader";
 import { SystemIcon } from "@/shared/commons/icon/SystemIcon";
 import NumberField from "@/shared/commons/input/NumberField";
 import { InfoPopover } from "@/shared/commons/popover/InfoPopover";
+import { Skeleton } from "@/shared/commons/skeleton/Skeleton";
 import { toast } from "@/shared/commons/toast/toast";
 import {
   navigateBack,
@@ -55,6 +56,8 @@ type WorkoutDraft = Partial<
   Omit<UpsertWorkoutRecordRequestDto, "burned_calories" | "date" | "set_list">
 > & {
   burned_calories?: number | null;
+  // 소모 칼로리를 직접 고쳤는지. 비어 있으면 처음 연 기록의 값으로 판단한다
+  calories_mode?: "auto" | "manual";
   set_list: Array<Partial<WorkoutSetRequestDto>>;
 };
 
@@ -73,10 +76,10 @@ const WORKOUT_NUMBER_FORMAT = {
 } satisfies Intl.NumberFormatOptions;
 
 const CARDIO_CALORIE_INFO_MESSAGES = [
-  "MET(대사당량) 지수를 기반으로, 체중과 운동 강도를 반영해 계산한 추정치입니다. 개인의 근육량이나 실제 심박수 등에 따라 소모량은 조금 다를 수 있어요.",
+  "MET(대사당량) 지수를 기반으로, 체중과 운동 강도를 반영해 계산한 추정치예요. 개인의 근육량이나 실제 심박수 등에 따라 소모량은 조금 다를 수 있어요.",
 ] as const;
 const WEIGHT_CALORIE_INFO_MESSAGES = [
-  "MET 지수를 기반으로, 체중과 운동 강도를 반영해 계산한 추정치입니다. 개인의 근육량이나 실제 심박수 등에 따라 소모량은 조금 다를 수 있어요.",
+  "MET 지수를 기반으로, 체중과 운동 강도를 반영해 계산한 추정치예요. 개인의 근육량이나 실제 심박수 등에 따라 소모량은 조금 다를 수 있어요.",
 ] as const;
 const WEIGHT_DURATION_INFO_MESSAGES = [
   "1회당 평균 수행 시간(3초)과 표준 휴식 시간(90초)을 고려해 자동 계산된 시간이에요.",
@@ -156,6 +159,7 @@ function createWorkoutRecordFromRequest(
   };
 }
 
+// screen: EXR-01-003
 export default function WorkoutUpsertPage() {
   const [searchParams] = useSearchParams();
   const queryClient = useQueryClient();
@@ -169,13 +173,12 @@ export default function WorkoutUpsertPage() {
   const editDate = useWorkoutRecordEditDate();
   const replaceEditRecord = useReplaceWorkoutRecordEditRecord();
   const isEditSession = isEditMode && editDate === date;
-  const {
-    data: workout,
-    isPending: workoutQueryPending,
-    isError: workoutQueryError,
-  } = useGetWorkoutDetailQuery(workoutId ?? 0, {
-    enabled: workoutId !== null,
-  });
+  const { data: workout, isPending: workoutQueryPending } = useGetWorkoutDetailQuery(
+    workoutId ?? 0,
+    {
+      enabled: workoutId !== null,
+    },
+  );
   const workoutRecordQuery = useGetWorkoutRecordQuery(date);
   const { data: profile } = useGetProfileQuery();
   const workoutRecordFromState =
@@ -242,10 +245,21 @@ export default function WorkoutUpsertPage() {
 
     return burnedCalories ? Math.round(burnedCalories) : undefined;
   }, [draft, profile, workout]);
-  const burnedCaloriesValue =
-    draft.burned_calories === undefined
-      ? calculatedBurnedCalories
-      : (draft.burned_calories ?? undefined);
+  // 저장된 기록을 고칠 때는 저장된 칼로리가 지금 입력값으로 계산한 값과 다르면 직접 입력한 값으로 본다
+  // (서버에 직접 입력 여부가 없어서)
+  const isBaselineCaloriesManual = useMemo(() => {
+    if (!targetWorkoutRecord || !workout || !profile) return false;
+
+    const baselineCalories = calculateWorkoutCalories({ draft: baselineDraft, workout, profile });
+    return Math.round(baselineCalories ?? 0) !== targetWorkoutRecord.burned_calories;
+  }, [baselineDraft, profile, targetWorkoutRecord, workout]);
+  const isManualCalories = draft.calories_mode
+    ? draft.calories_mode === "manual"
+    : isBaselineCaloriesManual;
+  // 직접 입력 상태에서는 시간 · 강도 · 세트를 바꿔도 칼로리를 유지한다
+  const burnedCaloriesValue = isManualCalories
+    ? (draft.burned_calories ?? undefined)
+    : calculatedBurnedCalories;
 
   const requestBody = useMemo<UpsertWorkoutRecordRequestDto | null>(() => {
     if (!workout || workoutId === null) return null;
@@ -293,24 +307,45 @@ export default function WorkoutUpsertPage() {
   const { mutate: upsertWorkoutRecord, isPending: isUpsertPending } =
     useUpsertWorkoutRecordMutation({
       onSuccess: () => {
-        toast.success("추가되었어요");
+        toast.success("운동을 추가했어요");
         navigateBack({ fallbackTo: getWorkoutRecordPath(date) });
       },
     });
 
+  const backFallbackPath = isEditMode
+    ? getWorkoutRecordEditPath(date)
+    : getWorkoutSearchPath(date, workoutPathOptions);
   const handleBack = () => {
-    navigateBack({
-      fallbackTo: isEditMode
-        ? getWorkoutRecordEditPath(date)
-        : getWorkoutSearchPath(date, workoutPathOptions),
-    });
+    navigateBack({ fallbackTo: backFallbackPath });
   };
 
+  // 운동 정보를 불러오지 못하면 안내하고 이전 화면으로 돌아간다. 다시 불러오다 실패해도 받은 정보가 있으면 그대로 쓴다
+  const isWorkoutUnavailable = workoutId === null || (!workoutQueryPending && !workout);
+  useEffect(() => {
+    if (!isWorkoutUnavailable) return;
+
+    toast.error("운동 정보를 불러오지 못했어요", "잠시 후 다시 시도해주세요");
+    navigateBack({ fallbackTo: backFallbackPath });
+  }, [backFallbackPath, isWorkoutUnavailable]);
+
   const updateDraft = (field: "burned_calories" | "workout_duration", value?: number) => {
+    updateCurrentDraft((current) =>
+      field === "burned_calories"
+        ? { ...current, burned_calories: value ?? null, calories_mode: "manual" }
+        : {
+            ...current,
+            workout_duration: value,
+            calories_mode: isManualCalories ? "manual" : "auto",
+          },
+    );
+  };
+
+  // [자동 계산]: 직접 입력한 칼로리를 버리고 다시 계산한 값을 쓴다
+  const resetToAutoCalories = () => {
     updateCurrentDraft((current) => ({
       ...current,
-      [field]: field === "burned_calories" && value === undefined ? null : value,
-      ...(field === "workout_duration" ? { burned_calories: undefined } : {}),
+      burned_calories: undefined,
+      calories_mode: "auto",
     }));
   };
 
@@ -318,7 +353,7 @@ export default function WorkoutUpsertPage() {
     updateCurrentDraft((current) => ({
       ...current,
       intensity,
-      ...(current.intensity === intensity ? {} : { burned_calories: undefined }),
+      calories_mode: isManualCalories ? "manual" : "auto",
     }));
   };
 
@@ -333,7 +368,7 @@ export default function WorkoutUpsertPage() {
             }
           : set,
       ),
-      burned_calories: undefined,
+      calories_mode: isManualCalories ? "manual" : "auto",
     }));
   };
 
@@ -354,7 +389,7 @@ export default function WorkoutUpsertPage() {
       return {
         ...current,
         set_list: [...current.set_list, { set_order: nextSetOrder }],
-        burned_calories: undefined,
+        calories_mode: isManualCalories ? "manual" : "auto",
       };
     });
   };
@@ -366,7 +401,7 @@ export default function WorkoutUpsertPage() {
       return {
         ...current,
         set_list: current.set_list.filter((set) => set.set_order !== setOrder),
-        burned_calories: undefined,
+        calories_mode: isManualCalories ? "manual" : "auto",
       };
     });
   };
@@ -390,12 +425,8 @@ export default function WorkoutUpsertPage() {
     });
   };
 
-  if (workoutQueryPending) {
-    return <></>;
-  }
-
-  if (workoutId === null || !workout || workoutQueryError) {
-    return navigateBack();
+  if (isWorkoutUnavailable || !workout) {
+    return <WorkoutUpsertSkeleton onBack={handleBack} />;
   }
 
   const renderWorkoutFields = () => {
@@ -410,6 +441,7 @@ export default function WorkoutUpsertPage() {
               min={0}
               max={60 * 24}
               step={10}
+              fractionDigits={0}
               unit="분"
               classNames={{
                 group: styles.timeInputGroup,
@@ -467,6 +499,9 @@ export default function WorkoutUpsertPage() {
             }
             unit="kcal"
             required
+            endSlot={
+              isManualCalories ? <ManualCaloriesActions onReset={resetToAutoCalories} /> : null
+            }
           />
         </>
       );
@@ -578,6 +613,9 @@ export default function WorkoutUpsertPage() {
           }
           unit="kcal"
           required
+          endSlot={
+            isManualCalories ? <ManualCaloriesActions onReset={resetToAutoCalories} /> : null
+          }
         />
 
         <Field
@@ -636,16 +674,38 @@ export default function WorkoutUpsertPage() {
   );
 }
 
+function WorkoutUpsertSkeleton({ onBack }: { onBack: () => void }) {
+  return (
+    <div className={`${styles.page} page`} aria-busy="true">
+      <header className={styles.header}>
+        <PageHeader title="운동 추가" onBack={onBack} />
+      </header>
+
+      <main className={`${styles.content} main`}>
+        <section className={styles.workoutTitleGroup}>
+          <Skeleton height={16} width={40} />
+          <Skeleton height={28} width={160} />
+        </section>
+        <Skeleton height={120} />
+        <Skeleton height={120} />
+      </main>
+    </div>
+  );
+}
+
 function Field({
   children,
   label,
   required = false,
   rightSlot,
+  endSlot,
 }: {
   children: ReactNode;
   label: string;
   required?: boolean;
   rightSlot?: ReactNode;
+  // 라벨 줄 오른쪽 끝에 붙는 것
+  endSlot?: ReactNode;
 }) {
   return (
     <section className={styles.field}>
@@ -653,9 +713,26 @@ function Field({
         <p className={`title-s-semi text-primary`}>{label}</p>
         {rightSlot}
         {required && <p className={`${styles.required} caption-m-medium`}>*필수</p>}
+        {endSlot ? <div className={styles.labelEnd}>{endSlot}</div> : null}
       </div>
       {children}
     </section>
+  );
+}
+
+// 소모 칼로리를 직접 고친 상태 표시 + 다시 자동 계산으로 되돌리는 버튼
+function ManualCaloriesActions({ onReset }: { onReset: () => void }) {
+  return (
+    <>
+      <span className={`${styles.manualBadge} caption-s-medium text-tertiary`}>직접 입력</span>
+      <button
+        type="button"
+        className={`${styles.autoCalculateButton} body-xs-regular`}
+        onClick={onReset}
+      >
+        자동 계산
+      </button>
+    </>
   );
 }
 
@@ -665,6 +742,7 @@ function LabeledNumberField({
   placeholder,
   required = false,
   rightSlot,
+  endSlot,
   unit,
   value,
 }: {
@@ -673,11 +751,12 @@ function LabeledNumberField({
   placeholder: string;
   required?: boolean;
   rightSlot?: ReactNode;
+  endSlot?: ReactNode;
   unit: string;
   value?: number;
 }) {
   return (
-    <Field label={label} required={required} rightSlot={rightSlot}>
+    <Field label={label} required={required} rightSlot={rightSlot} endSlot={endSlot}>
       <NumberField
         value={value}
         onChange={onChange}

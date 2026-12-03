@@ -36,6 +36,7 @@ type StepsDraftState = {
   steps?: number;
 };
 
+// screen: REC-02-001
 export default function StepsLogBottomSheetActivity() {
   const activity = useActivity();
   const date = activity.params.date ?? getTodayFormatDateKey();
@@ -76,12 +77,12 @@ export default function StepsLogBottomSheetActivity() {
   const { mutate: registerManualSteps, isPending: isManualStepsPending } = useRegisterStepsMutation(
     {
       onSuccess: () => {
-        toast.success("걸음 수가 기록되었어요");
+        toast.success("걸음 수를 기록했어요");
         closeSheet();
       },
       onError: (error) => {
         if (isRequestAbortError(error)) return;
-        toast.error("걸음 수 기록에 실패했어요");
+        toast.error("걸음 수를 기록하지 못했어요");
       },
     },
   );
@@ -89,14 +90,11 @@ export default function StepsLogBottomSheetActivity() {
   const handleSubmit = () => {
     const submittedSteps = draftSteps;
 
-    if (submittedSteps === undefined) {
-      toast.warning("걸음 수를 입력해주세요");
-      return;
-    }
+    if (submittedSteps === undefined) return;
 
     const nextSteps = toInteger(submittedSteps);
     if (nextSteps < 0 || nextSteps > MAX_STEPS) {
-      toast.warning("걸음 수는 0 ~ 999,999 사이로 입력해주세요");
+      toast.warning("걸음 수는 0~999,999 사이로 입력해주세요");
       return;
     }
 
@@ -167,7 +165,12 @@ export default function StepsLogBottomSheetActivity() {
           </div>
           {canInputSteps && (
             <div className={styles.sheetActions}>
-              <Button onClick={handleSubmit} fullWidth size="m" disabled={isManualStepsPending}>
+              <Button
+                onClick={handleSubmit}
+                fullWidth
+                size="m"
+                disabled={isManualStepsPending || draftSteps === undefined}
+              >
                 기록하기
               </Button>
               <Button

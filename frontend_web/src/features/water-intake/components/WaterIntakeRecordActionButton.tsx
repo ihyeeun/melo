@@ -5,6 +5,7 @@ import { PATH } from "@/router/path";
 import { SystemIcon } from "@/shared/commons/icon/SystemIcon";
 import { useNavigate } from "@/shared/navigation/stackflowNavigation";
 import { useSelectedDateKey } from "@/shared/stores/selectedDate.store";
+import { getTodayFormatDateKey } from "@/shared/utils/dateFormat";
 
 export function WaterIntakeRecordActionButton() {
   const selectdate = useSelectedDateKey();
@@ -18,11 +19,17 @@ export function WaterIntakeRecordActionButton() {
       }}
       className={styles.root}
     >
-      <p className="body-l-medium text-primary">오늘 섭취한 물</p>
+      <p className="body-l-medium text-primary">
+        {selectdate === getTodayFormatDateKey() ? "오늘 섭취한 물" : "섭취한 물"}
+      </p>
 
       <div className="marginLeft">
         <span className="title-l-medium text-primary">
-          {mlToLiter(recordWaterIntake?.water_intake ?? 0)}
+          {/* 물 기록 화면과 같은 소수 2자리 형식 */}
+          {mlToLiter(recordWaterIntake?.water_intake ?? 0).toLocaleString("ko-KR", {
+            minimumFractionDigits: 2,
+            maximumFractionDigits: 2,
+          })}
         </span>
         <span className="body-l-regular text-tertiary"> L</span>
       </div>
